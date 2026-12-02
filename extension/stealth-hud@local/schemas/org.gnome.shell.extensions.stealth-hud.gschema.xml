@@ -1,19 +1,19 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <schemalist>
   <schema id="org.gnome.shell.extensions.stealth-hud" path="/org/gnome/shell/extensions/stealth-hud/">
-    <key name="ai-answer-now" type="as"><default>['&lt;Super&gt;&lt;Shift&gt;Return']</default><summary>AI answer now</summary></key>
-    <key name="ai-solve-screen" type="as"><default>['&lt;Super&gt;&lt;Shift&gt;g']</default><summary>AI solve screen</summary></key>
-    <key name="ai-toggle-style" type="as"><default>['&lt;Super&gt;&lt;Shift&gt;b']</default><summary>Cycle AI answer style</summary></key>
+    <key name="ai-answer-now" type="as"><default>['&lt;Super&gt;&lt;Alt&gt;Return']</default><summary>AI answer now</summary></key>
+    <key name="ai-solve-screen" type="as"><default>['&lt;Super&gt;&lt;Alt&gt;g']</default><summary>AI solve screen</summary></key>
+    <key name="ai-toggle-style" type="as"><default>['&lt;Super&gt;&lt;Alt&gt;b']</default><summary>Cycle AI answer style</summary></key>
     <key name="toggle-focused-window" type="as">
-      <default>['&lt;Super&gt;&lt;Shift&gt;h']</default>
+      <default>['&lt;Super&gt;&lt;Alt&gt;h']</default>
       <summary>Toggle exclusion for the focused window</summary>
     </key>
     <key name="panic-interview-mode" type="as">
-      <default>['&lt;Super&gt;&lt;Shift&gt;p']</default>
+      <default>['&lt;Super&gt;&lt;Alt&gt;p']</default>
       <summary>Activate the Interview profile and hide notification banners</summary>
     </key>
     <key name="toggle-teleprompter" type="as">
-      <default>['&lt;Super&gt;&lt;Shift&gt;t']</default>
+      <default>['&lt;Super&gt;&lt;Alt&gt;t']</default>
       <summary>Show or hide the teleprompter</summary>
     </key>
     <key name="toggle-broadcast-cursor-freeze" type="as">
@@ -21,27 +21,27 @@
       <summary>Manually freeze or unfreeze the pointer in the shared display</summary>
     </key>
     <key name="shrink-teleprompter" type="as">
-      <default>['&lt;Super&gt;&lt;Shift&gt;Up']</default>
+      <default>['&lt;Super&gt;&lt;Alt&gt;Up']</default>
       <summary>Reduce teleprompter height</summary>
     </key>
     <key name="expand-teleprompter" type="as">
-      <default>['&lt;Super&gt;&lt;Shift&gt;Down']</default>
+      <default>['&lt;Super&gt;&lt;Alt&gt;Down']</default>
       <summary>Increase teleprompter height</summary>
     </key>
     <key name="previous-teleprompter-page" type="as">
-      <default>['&lt;Super&gt;&lt;Shift&gt;Left']</default>
+      <default>['&lt;Super&gt;&lt;Alt&gt;Left']</default>
       <summary>Show the previous page or note</summary>
     </key>
     <key name="next-teleprompter-page" type="as">
-      <default>['&lt;Super&gt;&lt;Shift&gt;Right']</default>
+      <default>['&lt;Super&gt;&lt;Alt&gt;Right']</default>
       <summary>Show the next page or note</summary>
     </key>
     <key name="capture-region" type="as">
-      <default>['&lt;Super&gt;&lt;Shift&gt;s']</default>
+      <default>['&lt;Super&gt;&lt;Alt&gt;x']</default>
       <summary>Select an area to capture</summary>
     </key>
     <key name="capture-full" type="as">
-      <default>['&lt;Super&gt;&lt;Shift&gt;a']</default>
+      <default>['&lt;Super&gt;&lt;Alt&gt;a']</default>
       <summary>Capture the primary monitor</summary>
     </key>
   </schema>

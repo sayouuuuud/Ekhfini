@@ -8,6 +8,7 @@ export class TeleprompterKeys {
     constructor(settings, hud) {
         this._settings = settings;
         this._native = new Gio.Settings({schema_id: 'org.gnome.desktop.wm.keybindings'});
+        this._shell = new Gio.Settings({schema_id: 'org.gnome.shell.keybindings'});
         this._bindings = [
             ['shrink-teleprompter', 'Up', () => hud.resize(-24)],
             ['expand-teleprompter', 'Down', () => hud.resize(24)],
@@ -15,7 +16,7 @@ export class TeleprompterKeys {
             ['next-teleprompter-page', 'Right', () => hud.navigate('next_card')],
         ];
         this._undo = [];
-        this._handlers = [settings, this._native].map(object =>
+        this._handlers = [settings, this._native, this._shell].map(object =>
             [object, object.connect('changed', () => this._sync())]);
     }
 
@@ -36,14 +37,27 @@ export class TeleprompterKeys {
         if (!this._visible)
             return;
         for (const [key, direction, callback] of this._bindings) {
-            const nativeKey = `move-to-monitor-${direction.toLowerCase()}`;
-            const defaultAccel = `<Super><Shift>${direction}`;
-            // Mutter prioritizes its built-in monitor shortcuts over duplicates.
-            // Route the stock binding in memory only while the HUD is visible.
-            if (this._settings.get_strv(key).join() === defaultAccel &&
-                this._native.get_strv(nativeKey).join() === defaultAccel &&
+            const accelerator = this._settings.get_strv(key);
+            const alt = `<Super><Alt>${direction}`;
+            const shift = `<Super><Shift>${direction}`;
+            const nativeKey = accelerator.join() === alt ?
+                `switch-to-workspace-${direction.toLowerCase()}` :
+                `move-to-monitor-${direction.toLowerCase()}`;
+            const expected = accelerator.join() === alt ? alt : shift;
+            const shellKey = `shift-overview-${direction.toLowerCase()}`;
+            if (accelerator.join() === alt && ['Up', 'Down'].includes(direction) &&
+                this._shell.get_strv(shellKey).includes(alt) &&
+                Meta.keybindings_set_custom_handler(shellKey, callback)) {
+                this._undo.push(() => Meta.keybindings_set_custom_handler(shellKey,
+                    () => Main.overview._overview.controls._shiftState(Meta.MotionDirection[direction.toUpperCase()])));
+                continue;
+            }
+            if (accelerator.join() === expected &&
+                this._native.get_strv(nativeKey).includes(expected) &&
                 Meta.keybindings_set_custom_handler(nativeKey, callback)) {
-                this._undo.push(() => Meta.keybindings_set_custom_handler(nativeKey, null));
+                const restore = nativeKey.startsWith('switch-to-workspace-') ?
+                    Main.wm._showWorkspaceSwitcher.bind(Main.wm) : null;
+                this._undo.push(() => Meta.keybindings_set_custom_handler(nativeKey, restore));
             } else if (Main.wm.addKeybinding(key, this._settings, Meta.KeyBindingFlags.NONE,
                 Shell.ActionMode.NORMAL, callback) !== Meta.KeyBindingAction.NONE) {
                 this._undo.push(() => Main.wm.removeKeybinding(key));

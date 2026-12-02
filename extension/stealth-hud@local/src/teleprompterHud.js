@@ -7,10 +7,11 @@ import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 import {expandPath, MAX_TEXT, normalizeLayout} from './phase3Config.js';
-import {FONT_FAMILY, HANDLE_HEIGHT, textDimensions, wrapText} from './viewportBudget.js';
+import {FONT_FAMILY, textDimensions, wrapText} from './viewportBudget.js';
 
 const BUDGET_DEBOUNCE_MS = 60;
-const MOVE_HANDLE_HEIGHT = 6;
+const MOVE_HANDLE_HEIGHT = 18;
+const RESIZE_HANDLE_HEIGHT = 12;
 const POSITION_KEYS = ['position_mode', 'x_px', 'y_px'];
 const INK = new Cogl.Color({red: 245, green: 247, blue: 250, alpha: 255});
 const clamp = (n, min, max) => Math.max(min, Math.min(n, max));
@@ -64,15 +65,20 @@ export class TeleprompterHud {
         });
         this._text = new Clutter.Actor({clip_to_allocation: true});
         this._handle = new St.Widget({
-            name: 'stealth-hud-resize-handle', reactive: true, can_focus: false,
+            name: 'stealth-hud-resize-handle', reactive: true, can_focus: false, track_hover: true,
             accessible_name: 'Resize teleprompter',
-            style: 'background-color: rgba(190, 207, 230, 0.50); border-radius: 4px;',
         });
         this._moveHandle = new St.Widget({
-            name: 'stealth-hud-move-handle', reactive: true, can_focus: false,
+            name: 'stealth-hud-move-handle', reactive: true, can_focus: false, track_hover: true,
             accessible_name: 'Move teleprompter',
-            style: 'background-color: rgba(190, 207, 230, 0.45); border-radius: 4px;',
         });
+        this._resizePill = new St.Widget({name: 'stealth-hud-resize-pill', reactive: false});
+        this._movePill = new St.Widget({name: 'stealth-hud-move-pill', reactive: false});
+        this._handle.add_child(this._resizePill);
+        this._moveHandle.add_child(this._movePill);
+        this._handle.connect('notify::hover', () => this._styleHandles());
+        this._moveHandle.connect('notify::hover', () => this._styleHandles());
+        this._styleHandles();
         this._actor.add_child(this._text);
         this._actor.add_child(this._handle);
         this._actor.add_child(this._moveHandle);
@@ -260,6 +266,7 @@ export class TeleprompterHud {
                     this.cancelResize();
             }),
         };
+        this._styleHandles();
         return Clutter.EVENT_STOP;
     }
 
@@ -277,6 +284,7 @@ export class TeleprompterHud {
             return;
         const {grab, release, revoked} = this._drag;
         this._drag = null;
+        this._styleHandles();
         grab.disconnect(revoked);
         grab.dismiss();
         release();
@@ -303,6 +311,7 @@ export class TeleprompterHud {
                     this.cancelMove();
             }),
         };
+        this._styleHandles();
         return Clutter.EVENT_STOP;
     }
 
@@ -315,7 +324,7 @@ export class TeleprompterHud {
         const monitor = Main.layoutManager.primaryMonitor;
         if (!monitor)
             return Clutter.EVENT_PROPAGATE;
-        if (this._layout.position_mode === 'top' && this._layout.alignment === 'full') {
+        if (this._layout.position_mode === 'top') {
             this.setLayout({position_mode: 'custom', x_px, y_px}, true);
         } else {
             const x = clamp(x_px, 0, Math.max(0, monitor.width - this._actor.width));
@@ -332,6 +341,7 @@ export class TeleprompterHud {
             return;
         const {grab, release, revoked} = this._move;
         this._move = null;
+        this._styleHandles();
         grab.disconnect(revoked);
         grab.dismiss();
         release();
@@ -354,13 +364,22 @@ export class TeleprompterHud {
         return visible;
     }
 
+    _styleHandles() {
+        const idle = 'rgba(205, 220, 240, 0.48)';
+        const active = 'rgba(235, 243, 255, 0.90)';
+        this._resizePill.set_style(`background-color: ${this._drag || this._handle.hover ? active : idle}; border-radius: 999px;`);
+        this._movePill.set_style(`background-color: ${this._move || this._moveHandle.hover ? active : idle}; border-radius: 999px;`);
+    }
+
     _render(follow = false, debounce = false) {
         const monitor = Main.layoutManager.primaryMonitor ?? {x: 0, y: 0, width: 0, height: 0};
         const layout = this._layout;
-        const pad = layout.padding_px;
+        const pad = {...layout.padding_px, top: Math.max(layout.padding_px.top, 14),
+            bottom: Math.max(layout.padding_px.bottom, RESIZE_HANDLE_HEIGHT)};
         const context = this._actor.get_pango_context();
         const custom = layout.position_mode === 'custom';
-        const size = textDimensions(custom ? {...layout, alignment: 'center'} : layout, monitor, context);
+        const size = textDimensions({...layout, padding_px: pad,
+            alignment: custom ? 'center' : layout.alignment}, monitor, context);
         const inset = layout.alignment === 'right' ? monitor.width - size.width :
             layout.alignment === 'center' ? Math.floor((monitor.width - size.width) / 2) : 0;
         const pinned = custom && layout.x_px !== null && layout.y_px !== null;
@@ -369,19 +388,26 @@ export class TeleprompterHud {
         this._actor.set_position(monitor.x + x, monitor.y + y);
         this._actor.set_size(size.width, size.height);
         this._actor.reactive = !layout.click_through;
-        this._actor.set_style(`background-color: rgba(18, 21, 28, ${layout.opacity});`);
+        const radius = custom ? '14px' : '0 0 14px 14px';
+        this._actor.set_style(`background-color: rgba(18, 21, 28, ${layout.opacity}); border: 1px solid rgba(255, 255, 255, 0.14); border-radius: ${radius}; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);`);
         this._text.set_position(pad.left, pad.top);
         this._text.set_size(size.textWidth, size.textHeight);
-        const handleWidth = Math.min(56, size.width);
-        const handleHeight = Math.min(HANDLE_HEIGHT, size.height);
+        const handleWidth = Math.min(160, size.width);
+        const handleHeight = Math.min(RESIZE_HANDLE_HEIGHT, size.height);
         this._handle.set_position(Math.floor((size.width - handleWidth) / 2), size.height - handleHeight);
         this._handle.set_size(handleWidth, handleHeight);
         this._handle.visible = handleHeight > 0;
-        const moveWidth = Math.min(72, size.width);
+        this._resizePill.set_size(Math.min(44, handleWidth), Math.min(4, handleHeight));
+        this._resizePill.set_position(Math.floor((handleWidth - this._resizePill.width) / 2),
+            Math.floor((handleHeight - this._resizePill.height) / 2));
+        const moveWidth = Math.min(220, size.width);
         const moveHeight = Math.min(MOVE_HANDLE_HEIGHT, size.height);
         this._moveHandle.set_position(Math.floor((size.width - moveWidth) / 2), 0);
         this._moveHandle.set_size(moveWidth, moveHeight);
         this._moveHandle.visible = moveWidth > 0 && moveHeight > 0;
+        this._movePill.set_size(Math.min(56, moveWidth), Math.min(5, moveHeight));
+        this._movePill.set_position(Math.floor((moveWidth - this._movePill.width) / 2),
+            Math.floor((moveHeight - this._movePill.height) / 2));
         const card = this._override ?? this._cards[this._index] ?? {title: '', body: ''};
         const text = [card.title, card.body.replace(/^[ \t]*[-*] +/gm, '• ')].filter(Boolean).join('\n');
         this._lines = wrapText(context, size.font, size.textWidth, text);

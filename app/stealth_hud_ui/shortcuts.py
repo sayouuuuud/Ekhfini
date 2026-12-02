@@ -10,6 +10,7 @@ from .widgets import button, group
 
 SCHEMA = "org.gnome.shell.extensions.stealth-hud"
 CURSOR_FREEZE = "toggle-broadcast-cursor-freeze"
+OPTIONAL_KEYS = {CURSOR_FREEZE, "ai-answer-now", "ai-solve-screen", "ai-toggle-style"}
 KEYS = {
     "toggle-focused-window": tr("Toggle Focused Window"),
     "panic-interview-mode": tr("Panic: Interview Mode"),
@@ -21,6 +22,9 @@ KEYS = {
     "next-teleprompter-page": tr("Next Teleprompter Page"),
     "capture-region": tr("Capture Region"),
     "capture-full": tr("Capture Full Screen"),
+    "ai-answer-now": tr("AI: Answer Now"),
+    "ai-solve-screen": tr("AI: Solve Screen"),
+    "ai-toggle-style": tr("AI: Switch Answer Style"),
 }
 
 
@@ -38,11 +42,11 @@ def resolve_settings(paths=None, source=None):
         except GLib.Error:
             continue
         schema = local.lookup(SCHEMA, False)
-        if schema and all(schema.has_key(key) for key in KEYS if key != CURSOR_FREEZE):
+        if schema and all(schema.has_key(key) for key in KEYS if key not in OPTIONAL_KEYS):
             return Gio.Settings.new_full(schema, None, None)
     schema = source.lookup(SCHEMA, True) if source else None
     return Gio.Settings.new_full(schema, None, None) if schema and all(
-        schema.has_key(key) for key in KEYS if key != CURSOR_FREEZE) else None
+        schema.has_key(key) for key in KEYS if key not in OPTIONAL_KEYS) else None
 
 
 def add_shortcuts(page, host):
