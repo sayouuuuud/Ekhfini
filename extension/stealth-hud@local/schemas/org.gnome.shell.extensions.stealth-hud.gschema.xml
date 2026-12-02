@@ -2,7 +2,10 @@
 <schemalist>
   <schema id="org.gnome.shell.extensions.stealth-hud" path="/org/gnome/shell/extensions/stealth-hud/">
     <key name="ai-answer-now" type="as"><default>['&lt;Super&gt;&lt;Alt&gt;Return']</default><summary>AI answer now</summary></key>
-    <key name="ai-solve-screen" type="as"><default>['&lt;Super&gt;&lt;Alt&gt;g']</default><summary>AI solve screen</summary></key>
+    <key name="ai-solve-screen" type="as">
+      <default>['&lt;Control&gt;&lt;Super&gt;Alt_L', '&lt;Control&gt;&lt;Super&gt;Alt_R', '&lt;Control&gt;&lt;Alt&gt;Super_L', '&lt;Control&gt;&lt;Alt&gt;Super_R', '&lt;Super&gt;&lt;Alt&gt;Control_L', '&lt;Super&gt;&lt;Alt&gt;Control_R']</default>
+      <summary>AI solve screen</summary>
+    </key>
     <key name="ai-toggle-style" type="as"><default>['&lt;Super&gt;&lt;Alt&gt;b']</default><summary>Cycle AI answer style</summary></key>
     <key name="toggle-focused-window" type="as">
       <default>['&lt;Super&gt;&lt;Alt&gt;h']</default>

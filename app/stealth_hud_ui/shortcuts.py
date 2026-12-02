@@ -72,7 +72,12 @@ def add_shortcuts(page, host):
 
         def refresh(*_, binding=key, target=row):
             names = []
-            for shortcut in settings.get_strv(binding):
+            shortcuts = settings.get_strv(binding)
+            if (binding == "ai-solve-screen" and
+                    shortcuts == settings.get_default_value(binding).unpack()):
+                target.set_subtitle("Ctrl + Super + Alt")
+                return
+            for shortcut in shortcuts:
                 valid, keyval, mods = Gtk.accelerator_parse(shortcut)
                 names.append(Gtk.accelerator_get_label(keyval, mods) if valid else shortcut)
             target.set_subtitle(", ".join(names) or tr("Disabled"))
