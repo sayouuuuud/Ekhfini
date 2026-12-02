@@ -4,6 +4,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 import os
 from pathlib import Path
+import re
+import stat
 from queue import Empty, Full, Queue
 import tempfile
 from threading import Event, Lock, Thread
@@ -24,6 +26,7 @@ MAX_SESSION_LOG = 500
 MAX_REVIEW_CHARS = 32000
 DEFAULT_TRANSCRIPTS_DIR = Path.home() / "Documents" / "Ekhfini-Transcripts"
 OMITTED_NOTE = "[Earlier turns omitted for length]"
+MAX_SCREEN_IMAGE_BYTES = 8 * 1024 * 1024
 
 
 def format_transcript_markdown(entries, title="Ekhfini Interview Transcript"):
@@ -228,6 +231,8 @@ class AiCompanionService:
         self._session_log = deque(maxlen=MAX_SESSION_LOG)
         self._review_generation = 0
         self._session = self._answer = None
+        self._vision_session = None
+        self._capture_pending = False
         self._transcription_sessions = Queue(maxsize=1)
         self._answer_sessions = Queue(maxsize=1)
         self._workers = []
@@ -364,7 +369,12 @@ class AiCompanionService:
 
     def stop(self):
         session = self._session
+        vision = self._vision_session
+        if vision is not None:
+            vision.stopped.set()
+            self._vision_session = None
         if session is None:
+            self._cancel_answer()
             return
         self._session = None
         session.stopped.set()
@@ -378,6 +388,10 @@ class AiCompanionService:
     def shutdown(self):
         self._closed = True
         self.stop()
+        if self._vision_session:
+            self._vision_session.stopped.set()
+            self._vision_session = None
+        self._cancel_answer()
         _keep_latest(self._transcription_sessions, None)
         _keep_latest(self._answer_sessions, None)
 
@@ -395,7 +409,7 @@ class AiCompanionService:
 
     def _post(self, session, callback, *args):
         def deliver():
-            if self._session is session:
+            if self._session is session or self._vision_session is session:
                 callback(session, *args)
             return GLib.SOURCE_REMOVE
 
@@ -680,6 +694,84 @@ class AiCompanionService:
         self.store.save_settings({"answer_style": style})
         return style
 
+    def solve_screen(self):
+        if self._closed or self._capture_pending:
+            return
+        if not self.bus.connected or not self.budget.get("budget"):
+            self.on_status_change(tr("Connect the Teleprompter before starting the AI Companion."))
+            return
+        try:
+            settings = self.store.load_settings()
+            keys = self.store.load_secrets()
+            if not keys["gemini_api_key"]:
+                self.on_status_change(tr("Save your Gemini API key before solving the screen."))
+                return
+        except (OSError, ValueError):
+            self.on_status_change(tr("Could not load AI Companion settings or keys."))
+            return
+        self._capture_pending = True
+        self.on_status_change(tr("Capturing screen for AI…"))
+
+        def captured(path, error):
+            self._capture_pending = False
+            if error or not path:
+                if not self._closed:
+                    self.on_status_change(tr("Could not capture screen for AI."))
+                return
+            try:
+                png = self._read_ai_capture(path)
+            except (OSError, ValueError):
+                if not self._closed:
+                    self.on_status_change(tr("Could not capture screen for AI."))
+                return
+            if self._closed or not self.bus.connected:
+                return
+            self._cancel_answer()
+            if self._vision_session:
+                self._vision_session.stopped.set()
+            session = self._session or _Session(settings, keys)
+            if not self._session:
+                self._vision_session = session
+            prompt = (build_system_prompt(self.budget, "", settings["answer_style"]) +
+                      " Analyze the provided screen and explain the solution concisely.")
+            history = [{"speaker": "Interviewer", "text": "Explain and solve the task shown on screen."}]
+            answer = _Answer(prompt, gemini_contents(history), f"ai-{uuid.uuid4().hex[:10]}",
+                             settings["answer_style"], history, settings["gemini_model"],
+                             settings["fallback_gemini_model"], False, settings["groq_chat_model"],
+                             image_png=png)
+            self._answer = answer
+            self.on_status_change(tr("Streaming Answer…"))
+
+            def stream():
+                try:
+                    with GeminiStreamClient(keys["gemini_api_key"]) as gemini:
+                        self._stream_answer(session, gemini, answer)
+                except AiError as exc:
+                    self._post(session, self._finish_answer, answer, str(exc))
+
+            Thread(target=stream, daemon=True).start()
+
+        self.bus.call("CaptureForAi", callback=captured, timeout=10000)
+
+    @staticmethod
+    def _read_ai_capture(path):
+        runtime = Path(GLib.get_user_runtime_dir())
+        file = Path(path)
+        if (file.parent != runtime or not re.fullmatch(r"ekhfini-ai-screen-[0-9a-f-]{36}\.png", file.name)):
+            raise ValueError("Invalid capture path")
+        try:
+            fd = os.open(file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > MAX_SCREEN_IMAGE_BYTES:
+                    raise ValueError("Invalid capture")
+                data = stream.read(MAX_SCREEN_IMAGE_BYTES + 1)
+                if len(data) > MAX_SCREEN_IMAGE_BYTES or not data.startswith(b"\x89PNG\r\n\x1a\n"):
+                    raise ValueError("Invalid PNG")
+                return data
+        finally:
+            file.unlink(missing_ok=True)
+
     def _cancel_answer(self, finalize=True):
         answer, self._answer = self._answer, None
         if answer is not None:
@@ -717,7 +809,11 @@ class AiCompanionService:
                         stream = groq.stream_answer(groq_messages(answer.prompt, answer.history_snapshot), model, answer.cancelled)
                         published_any = self._consume_answer(session, answer, stream, published_any, pending, remaining, last_sent)
                 else:
-                    stream = gemini.stream_answer(answer.prompt, answer.contents, model, answer.cancelled)
+                    if answer.image_png is None:
+                        stream = gemini.stream_answer(answer.prompt, answer.contents, model, answer.cancelled)
+                    else:
+                        stream = gemini.stream_answer(answer.prompt, answer.contents, model, answer.cancelled,
+                                                      image_png_bytes=answer.image_png)
                     published_any = self._consume_answer(session, answer, stream, published_any, pending, remaining, last_sent)
                 return
             except AiError as error:
@@ -774,7 +870,7 @@ class AiCompanionService:
 
     def _send(self, session, answer, method, signature, args):
         def done(ok, error):
-            if self._session is session and self._answer is answer:
+            if (self._session is session or self._vision_session is session) and self._answer is answer:
                 if error or ok is not True:
                     self._finish_answer(session, answer, tr("The Teleprompter could not display the answer."))
                 elif method == "AppendStreamChunk" and args[-1]:
@@ -782,7 +878,7 @@ class AiCompanionService:
                         self._log_turn("AI Answer", self.current_stream_text.strip())
                         self.on_transcript_update(list(self._history))
                     self._answer = None
-                    self.on_status_change(tr("Listening…"))
+                    self.on_status_change(tr("Listening…") if self.running else tr("Idle"))
 
         self.bus.call(method, signature, args, done)
 

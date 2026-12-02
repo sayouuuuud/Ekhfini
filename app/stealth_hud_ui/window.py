@@ -228,6 +228,7 @@ class MainWindow(Adw.ApplicationWindow):
             self.select_profile(self.profile_names[index])
 
     def on_connection(self, connected):
+        self.ai.connection_changed(connected)
         self.windows_pending = self.windows_dirty = self.status_pending = False
         self.active_capture = False
         if connected:
@@ -245,7 +246,9 @@ class MainWindow(Adw.ApplicationWindow):
             self._status_ui()
 
     def on_signal(self, signal, args):
-        if signal == "WindowsChanged":
+        if signal == "AiActionRequested":
+            self.ai.handle_action(args[0])
+        elif signal == "WindowsChanged":
             self.refresh_windows()
             self.refresh_status()
         elif signal == "ScreenShareStateChanged":

@@ -29,6 +29,10 @@ export class DbusService {
             GetViewportBudget: () => JSON.stringify(controller.getViewportBudget()),
             WakeSession: () => controller.wakeSession(),
             QuitApp: () => controller.quitApp(),
+            async CaptureForAiAsync(_args, invocation) {
+                const path = await controller.captureForAi();
+                invocation.return_value(new GLib.Variant('(s)', [path]));
+            },
             async CaptureSilentAsync(args, invocation) {
                 const path = await controller.captureSilent(...args);
                 invocation.return_value(new GLib.Variant('(s)', [path]));
@@ -48,6 +52,11 @@ export class DbusService {
     windowsChanged() {
         if (this._exported)
             this._object.emit_signal('WindowsChanged', null);
+    }
+
+    aiActionRequested(action) {
+        if (this._exported)
+            this._object.emit_signal('AiActionRequested', new GLib.Variant('(s)', [action]));
     }
 
     shareChanged(active) {

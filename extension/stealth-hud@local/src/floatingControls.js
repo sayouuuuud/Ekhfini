@@ -106,6 +106,12 @@ export class FloatingControls {
                 }
             }
         }
+        this._action(this._menu, 'stealth-hud-quick-ai-answer',
+            this._text('AI: Answer Now', 'الذكاء الاصطناعي: أجب الآن'),
+            () => this._controller.requestAiAction('answer_now'));
+        this._action(this._menu, 'stealth-hud-quick-ai-solve',
+            this._text('AI: Solve Screen', 'الذكاء الاصطناعي: حل الشاشة'),
+            () => this._controller.requestAiAction('solve_screen'));
         this._action(this._menu, 'stealth-hud-quick-quit',
             this._text('Quit Ekhfini', 'إغلاق Ekhfini'),
             () => this._controller.quitApp());

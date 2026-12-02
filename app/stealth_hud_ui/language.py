@@ -66,6 +66,12 @@ Could not save the review.|تعذّر حفظ المراجعة.
 Could not generate the interview review.|تعذّر إنشاء مراجعة المقابلة.
 Save your Gemini API key before requesting a review.|احفظ مفتاح Gemini API قبل طلب المراجعة.
 Answer Now|أجب الآن
+Solve Screen|حل الشاشة
+Capturing screen for AI…|جاري التقاط الشاشة للذكاء الاصطناعي…
+Could not capture screen for AI.|تعذّر التقاط الشاشة للذكاء الاصطناعي.
+Could not prepare the screen for Gemini.|تعذّر تجهيز الشاشة لـGemini.
+Save your Gemini API key before solving the screen.|احفظ مفتاح Gemini API قبل تحليل الشاشة.
+Answer style: {style}|أسلوب الإجابة: {style}
 Clear History|امسح السجل
 Recent Transcript|آخر نص مسجّل
 Interviewer|المُحاوِر

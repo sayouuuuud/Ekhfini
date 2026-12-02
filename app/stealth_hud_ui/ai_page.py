@@ -30,10 +30,13 @@ class AiPage(Adw.PreferencesPage):
         self.listen.add_css_class("suggested-action")
         actions = Adw.ActionRow(title=tr("Live Actions"))
         self.answer = button(tr("Answer Now"), lambda: self.service.answer_now())
+        self.solve = button(tr("Solve Screen"), lambda: self.service.solve_screen())
+        self.solve.set_sensitive(False)
         self.clear = button(tr("Clear History"), lambda: self.service.clear_history())
         self.answer.set_sensitive(False)
         self.clear.set_sensitive(False)
         actions.add_suffix(self.answer)
+        actions.add_suffix(self.solve)
         actions.add_suffix(self.clear)
         live.add(actions)
         export = Adw.ActionRow(title=tr("Session Export & Review"),
@@ -111,6 +114,27 @@ class AiPage(Adw.PreferencesPage):
 
     def bind_client(self, dbus_client):
         self.service = AiCompanionService(dbus_client, self.store, self._status_changed, self._transcript_changed)
+
+    def connection_changed(self, connected):
+        self.solve.set_sensitive(connected)
+
+    def handle_action(self, action):
+        if action == "answer_now":
+            self.service.answer_now()
+        elif action == "solve_screen":
+            self.service.solve_screen()
+        elif action == "toggle_style":
+            try:
+                style = self.service.cycle_answer_style()
+            except (OSError, ValueError):
+                self.host.toast(tr("Could not save the AI Companion settings."))
+                return
+            self._settings["answer_style"] = style
+            self._loading = True
+            self.answer_style.set_selected(ANSWER_STYLES.index(style))
+            self._loading = False
+            labels = (tr("Concise (Bullets)"), tr("STAR (Behavioral)"), tr("Technical Deep Dive"))
+            self.host.toast(tr("Answer style: {style}").format(style=labels[ANSWER_STYLES.index(style)]))
 
     def _load(self):
         try:

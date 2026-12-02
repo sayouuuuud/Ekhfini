@@ -135,6 +135,9 @@ export default class StealthHud extends Extension {
                 ['toggle-teleprompter', () => this.toggleHud()],
                 ['capture-region', () => Main.screenshotUI.open().catch(logError)],
                 ['capture-full', () => this._captureDefault('full')],
+                ['ai-answer-now', () => this.requestAiAction('answer_now')],
+                ['ai-solve-screen', () => this.requestAiAction('solve_screen')],
+                ['ai-toggle-style', () => this.requestAiAction('toggle_style')],
             ] : []),
         ]) {
             const action = Main.wm.addKeybinding(name, settings, Meta.KeyBindingFlags.NONE,
@@ -272,6 +275,29 @@ export default class StealthHud extends Extension {
         this._floatingHidden = false;
         this._applyConfig();
         return true;
+    }
+
+    requestAiAction(action) {
+        if (this._standby || !['answer_now', 'solve_screen', 'toggle_style'].includes(action))
+            return false;
+        this._dbus?.aiActionRequested(action);
+        return true;
+    }
+
+    async captureForAi() {
+        if (this._standby)
+            return '';
+        const screenshot = this._screenshot;
+        const path = await screenshot?.captureForAi() ?? '';
+        if (this._standby && path) {
+            try {
+                Gio.File.new_for_path(path).delete(null);
+            } catch {
+                // A revoked session may have already removed the file.
+            }
+            return '';
+        }
+        return path;
     }
 
     quitApp() {

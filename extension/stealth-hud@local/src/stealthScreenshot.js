@@ -288,6 +288,47 @@ export class StealthScreenshot {
         return settings.save_to_disk && !this._lockdown.get_boolean('disable-save-to-disk');
     }
 
+    async captureForAi() {
+        if (this._busy || this._blocked() || this._lockdown.get_boolean('disable-save-to-disk'))
+            return '';
+        const monitor = Main.layoutManager.primaryMonitor;
+        if (!monitor)
+            return '';
+        this._busy = true;
+        let file = null;
+        try {
+            const bytes = await this._snapshot('full', monitor, true);
+            if (this._blocked())
+                return '';
+            const name = `ekhfini-ai-screen-${GLib.uuid_string_random()}.png`;
+            file = Gio.File.new_for_path(GLib.build_filenamev([GLib.get_user_runtime_dir(), name]));
+            await file.replace_contents_bytes_async(bytes, null, false,
+                Gio.FileCreateFlags.PRIVATE, this._cancellable);
+            if (this._blocked()) {
+                file.delete(null);
+                return '';
+            }
+            // Remove an abandoned capture if its D-Bus caller exits before reading it.
+            GLib.timeout_add_seconds_once(GLib.PRIORITY_DEFAULT, 60, () => {
+                try {
+                    file.delete(null);
+                } catch {
+                    // The app normally removes it immediately.
+                }
+            });
+            return file.get_path();
+        } catch (error) {
+            try {
+                file?.delete(null);
+            } catch {
+                // The temporary file may not have been created.
+            }
+            return '';
+        } finally {
+            this._busy = false;
+        }
+    }
+
     async _save(bytes, saveDir) {
         const directory = expandPath(saveDir);
         if (GLib.mkdir_with_parents(directory, 0o700) !== 0)

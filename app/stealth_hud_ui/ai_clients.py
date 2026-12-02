@@ -1,5 +1,7 @@
 """Groq transcription and the Gemini streaming REST API."""
 import json
+import base64
+from copy import deepcopy
 
 from .ai_secrets import valid_groq_chat_model, valid_model
 from .language import tr
@@ -118,10 +120,18 @@ class GeminiStreamClient(_Provider):
             raise AiError(tr("Enter a valid Gemini model ID."))
         return f"{GEMINI_MODELS}/{model}"
 
-    def stream_answer(self, system_prompt, contents, model="gemini-2.5-flash", cancel_event=None):
+    def stream_answer(self, system_prompt, contents, model="gemini-2.5-flash", cancel_event=None,
+                      image_png_bytes=None):
         if cancel_event is not None and cancel_event.is_set():
             return
         url = f"{self._model_url(model)}:streamGenerateContent"
+        contents = deepcopy(contents)
+        if image_png_bytes is not None:
+            user_turn = next((turn for turn in reversed(contents) if turn.get("role") == "user"), None)
+            if user_turn is None:
+                raise AiError(tr("Could not prepare the screen for Gemini."))
+            user_turn["parts"].append({"inline_data": {
+                "mime_type": "image/png", "data": base64.b64encode(image_png_bytes).decode("ascii")}})
         payload = {
             "system_instruction": {"parts": [{"text": system_prompt}]},
             "contents": contents,

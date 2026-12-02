@@ -5,7 +5,8 @@ from gi.repository import Gio, GLib
 
 NAME = "org.stealthhud.Daemon"
 PATH = "/org/stealthhud/Daemon"
-SIGNALS = ("WindowsChanged", "ScreenShareStateChanged", "ViewportBudgetChanged", "ScreenshotCaptured")
+SIGNALS = ("WindowsChanged", "ScreenShareStateChanged", "ViewportBudgetChanged", "ScreenshotCaptured",
+           "AiActionRequested")
 
 
 class DaemonClient:
