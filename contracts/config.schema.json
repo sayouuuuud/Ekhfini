@@ -1,0 +1,240 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Stealth HUD configuration version 1",
+  "type": "object",
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "active_profile": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "auto_arm_on_screencast": {
+      "type": "boolean"
+    },
+    "dnd_shield_enabled": {
+      "type": "boolean"
+    },
+    "cursor_stealth_mode": {
+      "enum": [
+        "normal",
+        "freeze",
+        "hide"
+      ]
+    },
+    "hide_from_overview_and_alttab": {
+      "type": "boolean"
+    },
+    "show_topbar_indicator": {
+      "type": "boolean"
+    },
+    "show_floating_controls": {
+      "type": "boolean"
+    },
+    "cloak_topbar_indicator": {
+      "type": "boolean"
+    },
+    "local_border": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "color": {
+          "type": "string",
+          "pattern": "^#[0-9a-fA-F]{6}$"
+        },
+        "width_px": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 12
+        }
+      }
+    },
+    "profiles": {
+      "type": "object",
+      "propertyNames": {
+        "minLength": 1,
+        "maxLength": 64
+      },
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "rules"
+        ],
+        "properties": {
+          "rules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/rule"
+            }
+          }
+        }
+      }
+    },
+    "notes": {
+      "type": "array"
+    },
+    "screenshot": {
+      "type": "object",
+      "properties": {
+        "save_to_disk": {"type": "boolean", "default": true},
+        "save_dir": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "pattern": "^(?:/|~/)"
+        },
+        "copy_to_clipboard": {
+          "type": "boolean"
+        },
+        "exclude_stealth_actors": {
+          "type": "boolean",
+          "default": true
+        }
+      }
+    },
+    "teleprompter": {
+      "type": "object",
+      "properties": {
+        "visible": {
+          "type": "boolean"
+        },
+        "width_px": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8192
+        },
+        "width_percent": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 1,
+              "maximum": 100
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "height_px": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8192
+        },
+        "alignment": {
+          "enum": [
+            "center",
+            "full",
+            "left",
+            "right"
+          ]
+        },
+        "padding_px": {
+          "type": "object",
+          "properties": {
+            "top": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 256
+            },
+            "bottom": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 256
+            },
+            "left": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 256
+            },
+            "right": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 256
+            }
+          }
+        },
+        "font_size_px": {
+          "type": "integer",
+          "minimum": 6,
+          "maximum": 128
+        },
+        "line_height": {
+          "type": "number",
+          "minimum": 1,
+          "maximum": 4
+        },
+        "opacity": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "click_through": {
+          "type": "boolean"
+        },
+        "active_note_index": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000
+        },
+        "notes_dir": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096,
+              "pattern": "^(?:/|~/)"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    }
+  },
+  "$defs": {
+    "rule": {
+      "type": "object",
+      "required": [
+        "id",
+        "type",
+        "pattern"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "type": {
+          "enum": [
+            "app_id",
+            "title",
+            "title_substring",
+            "title_regex"
+          ]
+        },
+        "pattern": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "match": {
+          "enum": [
+            "substring",
+            "regex"
+          ]
+        },
+        "ignore_case": {
+          "type": "boolean"
+        },
+        "locked": {
+          "type": "boolean"
+        }
+      }
+    }
+  }
+}

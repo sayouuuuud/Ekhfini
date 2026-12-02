@@ -1,0 +1,101 @@
+.stealth-hud-floating-controls {
+    spacing: 8px;
+}
+
+.stealth-hud-floating-button {
+    width: 40px;
+    height: 40px;
+    border-radius: 99px;
+    border: 1px solid #657587;
+    background-color: #17212c;
+    color: #ffffff;
+}
+
+.stealth-hud-floating-button:hover,
+.stealth-hud-floating-button:focus {
+    background-color: #33465b;
+}
+
+.stealth-hud-floating-button.frozen {
+    border-color: #bef3d8;
+    background-color: #1f5947;
+}
+
+.stealth-hud-quick-menu {
+    padding: 8px;
+    spacing: 4px;
+    border-radius: 16px;
+    border: 1px solid #526177;
+    background-color: #19222e;
+    color: #f8fbff;
+}
+
+.stealth-hud-quick-heading,
+.stealth-hud-quick-empty {
+    padding: 8px 10px;
+    color: #c0c9d6;
+}
+
+.stealth-hud-quick-heading {
+    font-weight: bold;
+}
+
+.stealth-hud-quick-action {
+    padding: 9px 10px;
+    border-radius: 8px;
+}
+
+.stealth-hud-quick-action:hover,
+.stealth-hud-quick-action:focus {
+    background-color: #34455b;
+}
+
+.stealth-hud-quick-action:insensitive {
+    color: #9ba7b4;
+}
+
+.stealth-hud-quick-scroll {
+    max-height: 235px;
+}
+
+.stealth-hud-screenshot-panel {
+    padding: 14px 16px;
+    spacing: 10px;
+    border: 1px solid #526177;
+    border-radius: 16px;
+    background-color: #19222e;
+    color: #f8fbff;
+}
+
+.stealth-hud-screenshot-title {
+    font-size: 1.12em;
+    font-weight: bold;
+}
+
+.stealth-hud-screenshot-hint {
+    color: #d0dae6;
+}
+
+.stealth-hud-screenshot-actions {
+    spacing: 8px;
+}
+
+.stealth-hud-screenshot-action {
+    padding: 8px 12px;
+    border-radius: 8px;
+    background-color: #34455b;
+}
+
+.stealth-hud-screenshot-action.capture {
+    background-color: #2467ad;
+}
+
+.stealth-hud-screenshot-action:hover,
+.stealth-hud-screenshot-action:focus {
+    background-color: #447db1;
+}
+
+.stealth-hud-screenshot-outline {
+    border: 2px solid #8adeff;
+    background-color: rgba(65, 162, 220, 0.13);
+}

@@ -1,0 +1,6 @@
+{
+  "uuid": "phase2-probe@local",
+  "name": "Stealth HUD lab probe",
+  "description": "Test instrumentation for disposable GNOME Shell sessions.",
+  "shell-version": ["50"]
+}

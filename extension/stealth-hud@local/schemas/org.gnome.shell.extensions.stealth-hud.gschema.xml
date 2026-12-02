@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.stealth-hud" path="/org/gnome/shell/extensions/stealth-hud/">
+    <key name="toggle-focused-window" type="as">
+      <default>['&lt;Super&gt;&lt;Shift&gt;h']</default>
+      <summary>Toggle exclusion for the focused window</summary>
+    </key>
+    <key name="panic-interview-mode" type="as">
+      <default>['&lt;Super&gt;&lt;Shift&gt;p']</default>
+      <summary>Activate the Interview profile and hide notification banners</summary>
+    </key>
+    <key name="toggle-teleprompter" type="as">
+      <default>['&lt;Super&gt;&lt;Shift&gt;t']</default>
+      <summary>Show or hide the teleprompter</summary>
+    </key>
+    <key name="toggle-broadcast-cursor-freeze" type="as">
+      <default>['F8']</default>
+      <summary>Manually freeze or unfreeze the pointer in the shared display</summary>
+    </key>
+    <key name="shrink-teleprompter" type="as">
+      <default>['&lt;Super&gt;&lt;Shift&gt;Up']</default>
+      <summary>Reduce teleprompter height</summary>
+    </key>
+    <key name="expand-teleprompter" type="as">
+      <default>['&lt;Super&gt;&lt;Shift&gt;Down']</default>
+      <summary>Increase teleprompter height</summary>
+    </key>
+    <key name="previous-teleprompter-page" type="as">
+      <default>['&lt;Super&gt;&lt;Shift&gt;Left']</default>
+      <summary>Show the previous page or note</summary>
+    </key>
+    <key name="next-teleprompter-page" type="as">
+      <default>['&lt;Super&gt;&lt;Shift&gt;Right']</default>
+      <summary>Show the next page or note</summary>
+    </key>
+    <key name="capture-region" type="as">
+      <default>['&lt;Super&gt;&lt;Shift&gt;s']</default>
+      <summary>Select an area to capture</summary>
+    </key>
+    <key name="capture-full" type="as">
+      <default>['&lt;Super&gt;&lt;Shift&gt;a']</default>
+      <summary>Capture the primary monitor</summary>
+    </key>
+  </schema>
+</schemalist>

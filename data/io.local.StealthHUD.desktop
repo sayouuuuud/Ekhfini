@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Stealth HUD
+Comment=Manage window privacy, teleprompter, and screen captures
+Exec=stealth-hud
+Icon=io.local.StealthHUD
+Terminal=false
+Type=Application
+Categories=Utility;
+StartupWMClass=io.local.StealthHUD
+StartupNotify=true

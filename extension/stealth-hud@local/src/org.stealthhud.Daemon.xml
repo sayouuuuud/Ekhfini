@@ -1,0 +1,76 @@
+<node>
+  <interface name="org.stealthhud.Daemon">
+    <method name="ListWindows">
+      <arg name="json_windows" type="s" direction="out"/>
+    </method>
+    <method name="SetWindowExcluded">
+      <arg name="window_id" type="u" direction="in"/>
+      <arg name="excluded" type="b" direction="in"/>
+      <arg name="ok" type="b" direction="out"/>
+    </method>
+    <method name="ToggleFocusedWindow">
+      <arg name="now_excluded" type="b" direction="out"/>
+    </method>
+    <method name="SetWindowPinned">
+      <arg name="window_id" type="u" direction="in"/>
+      <arg name="pinned" type="b" direction="in"/>
+      <arg name="ok" type="b" direction="out"/>
+    </method>
+    <method name="SetProfile">
+      <arg name="profile_name" type="s" direction="in"/>
+      <arg name="ok" type="b" direction="out"/>
+    </method>
+    <method name="ActivatePanic">
+      <arg name="ok" type="b" direction="out"/>
+    </method>
+    <method name="ReloadConfig">
+      <arg name="ok" type="b" direction="out"/>
+    </method>
+    <method name="GetStatus">
+      <arg name="json_status" type="s" direction="out"/>
+    </method>
+    <method name="SetTeleprompterVisible">
+      <arg name="visible" type="b" direction="in"/>
+      <arg name="ok" type="b" direction="out"/>
+    </method>
+    <method name="SetTeleprompterLayout">
+      <arg name="json_layout" type="s" direction="in"/>
+      <arg name="ok" type="b" direction="out"/>
+    </method>
+    <method name="SetTeleprompterContent">
+      <arg name="title" type="s" direction="in"/>
+      <arg name="body" type="s" direction="in"/>
+      <arg name="mode" type="s" direction="in"/>
+      <arg name="ok" type="b" direction="out"/>
+    </method>
+    <method name="AppendStreamChunk">
+      <arg name="stream_id" type="s" direction="in"/>
+      <arg name="text_chunk" type="s" direction="in"/>
+      <arg name="is_final" type="b" direction="in"/>
+      <arg name="ok" type="b" direction="out"/>
+    </method>
+    <method name="NavigateTeleprompter">
+      <arg name="action" type="s" direction="in"/>
+      <arg name="ok" type="b" direction="out"/>
+    </method>
+    <method name="GetViewportBudget">
+      <arg name="json_budget" type="s" direction="out"/>
+    </method>
+    <method name="CaptureSilent">
+      <arg name="mode" type="s" direction="in"/>
+      <arg name="exclude_stealth" type="b" direction="in"/>
+      <arg name="copy_clipboard" type="b" direction="in"/>
+      <arg name="saved_path" type="s" direction="out"/>
+    </method>
+    <signal name="WindowsChanged"/>
+    <signal name="ScreenShareStateChanged">
+      <arg name="active" type="b"/>
+    </signal>
+    <signal name="ViewportBudgetChanged">
+      <arg name="json_budget" type="s"/>
+    </signal>
+    <signal name="ScreenshotCaptured">
+      <arg name="saved_path" type="s"/>
+    </signal>
+  </interface>
+</node>

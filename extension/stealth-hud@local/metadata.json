@@ -1,0 +1,8 @@
+{
+  "uuid": "stealth-hud@local",
+  "name": "Stealth HUD",
+  "description": "Manage window exclusion and share profiles with the Stealth HUD Mutter patch.",
+  "shell-version": ["50"],
+  "settings-schema": "org.gnome.shell.extensions.stealth-hud",
+  "version": 10
+}

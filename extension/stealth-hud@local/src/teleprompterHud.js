@@ -1,0 +1,344 @@
+import Clutter from 'gi://Clutter';
+import Cogl from 'gi://Cogl';
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+import St from 'gi://St';
+
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+
+import {expandPath, MAX_TEXT, normalizeLayout} from './phase3Config.js';
+import {FONT_FAMILY, HANDLE_HEIGHT, textDimensions, wrapText} from './viewportBudget.js';
+
+const BUDGET_DEBOUNCE_MS = 60;
+const INK = new Cogl.Color({red: 245, green: 247, blue: 250, alpha: 255});
+const clamp = (n, min, max) => Math.max(min, Math.min(n, max));
+
+function readCards(directory) {
+    const cards = [];
+    try {
+        const root = Gio.File.new_for_path(directory);
+        const list = root.enumerate_children('standard::name,standard::type,standard::size',
+            Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
+        const names = [];
+        try {
+            for (let info; (info = list.next_file(null)) && names.length < 256;) {
+                const name = info.get_name();
+                if (info.get_file_type() === Gio.FileType.REGULAR &&
+                    info.get_size() <= 65536 && /\.(txt|md)$/i.test(name))
+                    names.push(name);
+            }
+        } finally {
+            list.close(null);
+        }
+        for (const name of names.sort()) {
+            try {
+                const [, bytes] = root.get_child(name).load_contents(null);
+                const body = new TextDecoder('utf-8', {fatal: true}).decode(bytes);
+                cards.push({title: name.replace(/\.(txt|md)$/i, ''), body});
+            } catch {
+                // An unreadable card does not prevent other cards from loading.
+            }
+        }
+    } catch (error) {
+        if (!error.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND))
+            console.warn(`Stealth HUD notes: ${error.message}`);
+    }
+    return cards;
+}
+
+export class TeleprompterHud {
+    constructor(freeze, changed) {
+        this._freeze = freeze;
+        this._changed = changed;
+        this._layout = normalizeLayout({});
+        this._index = 0;
+        this._line = 0;
+        this._cards = [];
+        this._mode = 'notes';
+        this._actor = new St.Widget({
+            name: 'stealth-hud-teleprompter', visible: false, can_focus: false,
+            clip_to_allocation: true, accessible_name: 'Stealth HUD teleprompter',
+        });
+        this._text = new Clutter.Actor({clip_to_allocation: true});
+        this._handle = new St.Widget({
+            name: 'stealth-hud-resize-handle', reactive: true, can_focus: false,
+            accessible_name: 'Resize teleprompter',
+            style: 'background-color: rgba(190, 207, 230, 0.50); border-radius: 4px;',
+        });
+        this._actor.add_child(this._text);
+        this._actor.add_child(this._handle);
+        Main.layoutManager.uiGroup.add_child(this._actor);
+
+        this._handle.connect('button-press-event', (_actor, event) => this._beginResize(event));
+        this._handle.connect('motion-event', (_actor, event) => this._moveResize(event));
+        this._handle.connect('button-release-event', (_actor, event) => {
+            if (event.get_button() !== 1 || !this._drag)
+                return Clutter.EVENT_PROPAGATE;
+            this.cancelResize();
+            return Clutter.EVENT_STOP;
+        });
+        this._actor.connect('scroll-event', (_actor, event) => {
+            if (this._layout.click_through)
+                return Clutter.EVENT_PROPAGATE;
+            const direction = event.get_scroll_direction();
+            const dy = direction === Clutter.ScrollDirection.SMOOTH ? event.get_scroll_delta()[1] :
+                direction === Clutter.ScrollDirection.UP ? -1 :
+                    direction === Clutter.ScrollDirection.DOWN ? 1 : 0;
+            if (dy === 0)
+                return Clutter.EVENT_PROPAGATE;
+            this.navigate(dy < 0 ? 'scroll_up' : 'scroll_down');
+            return Clutter.EVENT_STOP;
+        });
+        this._monitorId = Main.layoutManager.connect('monitors-changed', () => {
+            this.cancelResize();
+            this._render();
+        });
+        this._sessionId = Main.sessionMode.connect('updated', () => this._render());
+    }
+
+    setConfig(layout, cards, directory) {
+        this._configuredCards = cards;
+        this._directory = directory;
+        this._layout = layout;
+        this._loadCards();
+        this._selectConfiguredIndex();
+        if (this._mode === 'notes')
+            this._returnToNotes();
+        this._render();
+    }
+
+    _loadCards() {
+        const layout = this._layout;
+        const dir = layout.notes_dir ? expandPath(layout.notes_dir) :
+            GLib.build_filenamev([this._directory, 'notes']);
+        this._cards = [...this._configuredCards, ...readCards(dir)].slice(0, 256)
+            .filter(card => card && typeof card.title === 'string')
+            .map(({title, body}) => ({
+                title: title.slice(0, 512),
+                body: typeof body === 'string' ? body.slice(0, MAX_TEXT) : '',
+            }));
+    }
+
+    _selectConfiguredIndex() {
+        this._index = clamp(this._layout.active_note_index, 0, Math.max(0, this._cards.length - 1));
+    }
+
+    _returnToNotes() {
+        this._line = 0;
+        this._mode = 'notes';
+        this._override = null;
+        this._stream = null;
+    }
+
+    get visible() {
+        return this._layout.visible;
+    }
+
+    get budget() {
+        return this._budget;
+    }
+
+    setLayout(value, debounce = false) {
+        const previousDir = this._layout.notes_dir;
+        this._layout = normalizeLayout(value, this._layout);
+        const directoryChanged = this._layout.notes_dir !== previousDir;
+        if (directoryChanged)
+            this._loadCards();
+        if (directoryChanged || Object.hasOwn(value, 'active_note_index'))
+            this._selectConfiguredIndex();
+        if (Object.hasOwn(value, 'active_note_index') || (directoryChanged && this._mode === 'notes'))
+            this._returnToNotes();
+        this._render(false, debounce);
+        return true;
+    }
+
+    resize(delta) {
+        const limit = Math.max(1, Main.layoutManager.primaryMonitor?.height ?? 8192);
+        return this.setLayout({height_px: clamp(Math.min(this._layout.height_px, limit) + delta, 1, limit)});
+    }
+
+    setContent(title, body, mode) {
+        if (!['notes', 'stream'].includes(mode) || title.length > 512 || body.length > MAX_TEXT)
+            return false;
+        this._mode = mode;
+        this._override = {title, body};
+        this._stream = mode === 'stream' ? {id: null, final: false, title, body} : null;
+        this._line = 0;
+        this._render();
+        return true;
+    }
+
+    append(id, chunk, final) {
+        if (!id || id.length > 128 || chunk.length > MAX_TEXT)
+            return false;
+        const current = this._mode === 'stream' ? this._stream : null;
+        const same = current?.id === id || current?.id === null;
+        if (same && (current.final || current.body.length + chunk.length > MAX_TEXT))
+            return false;
+        const lastPage = this._line + (this._budget?.budget.max_visible_lines ?? 0) >= this._lines.length;
+        this._stream = {
+            id, final, title: same ? current.title : '',
+            body: (same ? current.body : '') + chunk,
+        };
+        this._mode = 'stream';
+        this._override = this._stream;
+        if (!same)
+            this._line = 0;
+        this._render(!same || lastPage);
+        return true;
+    }
+
+    navigate(action) {
+        if (action === 'return_to_notes') {
+            this._returnToNotes();
+            this._render();
+            return true;
+        }
+        const rows = Math.max(1, this._budget?.budget.max_visible_lines ?? 0);
+        const last = Math.max(0, this._lines.length - rows);
+        if (action === 'scroll_up' || action === 'scroll_down') {
+            this._line = clamp(this._line + (action === 'scroll_up' ? -1 : 1), 0, last);
+        } else if (action === 'next_card' || action === 'prev_card') {
+            const step = action === 'next_card' ? 1 : -1;
+            const page = this._line + step * rows;
+            if (this._mode === 'stream' || (step > 0 ? this._line < last : this._line > 0)) {
+                this._line = clamp(page, 0, last);
+            } else if (this._cards.length) {
+                this._index = (this._index + step + this._cards.length) % this._cards.length;
+                this._override = null;
+                this._line = 0;
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        this._render();
+        return true;
+    }
+
+    _beginResize(event) {
+        if (event.get_button() !== 1 || this._drag)
+            return Clutter.EVENT_PROPAGATE;
+        const grab = global.stage.grab(this._handle);
+        if (grab.is_revoked()) {
+            grab.dismiss();
+            return Clutter.EVENT_PROPAGATE;
+        }
+        this._drag = {
+            grab, release: this._freeze.acquire(), y: event.get_coords()[1],
+            height: this._actor.height,
+            revoked: grab.connect('notify::revoked', () => {
+                if (grab.is_revoked())
+                    this.cancelResize();
+            }),
+        };
+        return Clutter.EVENT_STOP;
+    }
+
+    _moveResize(event) {
+        if (!this._drag)
+            return Clutter.EVENT_PROPAGATE;
+        const limit = Main.layoutManager.primaryMonitor?.height ?? 8192;
+        const height = Math.round(this._drag.height + event.get_coords()[1] - this._drag.y);
+        this.setLayout({height_px: clamp(height, 1, limit)}, true);
+        return Clutter.EVENT_STOP;
+    }
+
+    cancelResize(publish = true) {
+        if (!this._drag)
+            return;
+        const {grab, release, revoked} = this._drag;
+        this._drag = null;
+        grab.disconnect(revoked);
+        grab.dismiss();
+        release();
+        if (this._clearBudgetTimer() && publish)
+            this._changed(this._budget);
+    }
+
+    _syncVisibility() {
+        const visible = this._layout.visible && !!Main.layoutManager.primaryMonitor &&
+            !Main.sessionMode.isLocked && !Main.sessionMode.isGreeter;
+        if (!visible) {
+            this.cancelResize();
+            this._actor.hide();
+            this._actor.set_exclude_from_screencast(false);
+        } else {
+            this._actor.set_exclude_from_screencast(true);
+            this._actor.show();
+        }
+        return visible;
+    }
+
+    _render(follow = false, debounce = false) {
+        const monitor = Main.layoutManager.primaryMonitor ?? {x: 0, y: 0, width: 0, height: 0};
+        const layout = this._layout;
+        const pad = layout.padding_px;
+        const context = this._actor.get_pango_context();
+        const size = textDimensions(layout, monitor, context);
+        const inset = layout.alignment === 'right' ? monitor.width - size.width :
+            layout.alignment === 'center' ? Math.floor((monitor.width - size.width) / 2) : 0;
+        this._actor.set_position(monitor.x + inset, monitor.y);
+        this._actor.set_size(size.width, size.height);
+        this._actor.reactive = !layout.click_through;
+        this._actor.set_style(`background-color: rgba(18, 21, 28, ${layout.opacity});`);
+        this._text.set_position(pad.left, pad.top);
+        this._text.set_size(size.textWidth, size.textHeight);
+        const handleWidth = Math.min(56, size.width);
+        const handleHeight = Math.min(HANDLE_HEIGHT, size.height);
+        this._handle.set_position(Math.floor((size.width - handleWidth) / 2), size.height - handleHeight);
+        this._handle.set_size(handleWidth, handleHeight);
+        this._handle.visible = handleHeight > 0;
+        const card = this._override ?? this._cards[this._index] ?? {title: '', body: ''};
+        const text = [card.title, card.body.replace(/^[ \t]*[-*] +/gm, '• ')].filter(Boolean).join('\n');
+        this._lines = wrapText(context, size.font, size.textWidth, text);
+        const rows = size.budget.max_visible_lines;
+        const last = Math.max(0, this._lines.length - rows);
+        this._line = follow ? last : clamp(this._line, 0, last);
+        this._text.destroy_all_children();
+        for (const [index, line] of this._lines.slice(this._line, this._line + rows).entries()) {
+            const actor = new Clutter.Text({text: line, color: INK, single_line_mode: true});
+            actor.set_font_description(size.font);
+            actor.set_position(0, index * size.lineHeight);
+            actor.set_size(size.textWidth, size.lineHeight);
+            this._text.add_child(actor);
+        }
+        const next = {
+            mode: this._mode, visible: this._syncVisibility(),
+            box_px: {width: size.width, height: size.height},
+            padding_px: pad, font_family: FONT_FAMILY, font_size_px: layout.font_size_px,
+            line_height_px: size.lineHeight, alignment: layout.alignment, budget: size.budget,
+        };
+        if (JSON.stringify(next) !== JSON.stringify(this._budget)) {
+            this._budget = next;
+            this._clearBudgetTimer();
+            if (debounce && this._drag) {
+                this._budgetTimer = GLib.timeout_add_once(GLib.PRIORITY_DEFAULT, BUDGET_DEBOUNCE_MS, () => {
+                    this._budgetTimer = 0;
+                    this._changed(this._budget);
+                });
+            } else {
+                this._changed(next);
+            }
+        }
+    }
+
+    _clearBudgetTimer() {
+        if (!this._budgetTimer)
+            return false;
+        GLib.source_remove(this._budgetTimer);
+        this._budgetTimer = 0;
+        return true;
+    }
+
+    destroy() {
+        this.cancelResize(false);
+        this._clearBudgetTimer();
+        Main.layoutManager.disconnect(this._monitorId);
+        Main.sessionMode.disconnect(this._sessionId);
+        this._actor.hide();
+        this._actor.set_exclude_from_screencast(false);
+        this._actor.destroy();
+    }
+}

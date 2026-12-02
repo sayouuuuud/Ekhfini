@@ -1,0 +1,72 @@
+{
+  "version": 1,
+  "active_profile": "Interview",
+  "auto_arm_on_screencast": true,
+  "dnd_shield_enabled": true,
+  "cursor_stealth_mode": "freeze",
+  "hide_from_overview_and_alttab": true,
+  "show_topbar_indicator": true,
+  "show_floating_controls": true,
+  "cloak_topbar_indicator": true,
+  "local_border": {
+    "enabled": true,
+    "color": "#2ec27e",
+    "width_px": 2
+  },
+  "profiles": {
+    "Interview": {
+      "rules": [
+        {
+          "id": "self",
+          "type": "app_id",
+          "pattern": "io.local.StealthHUD",
+          "locked": true
+        },
+        {
+          "id": "presenter-notes",
+          "type": "title_substring",
+          "pattern": "Presenter notes",
+          "ignore_case": true
+        }
+      ]
+    },
+    "Work": {
+      "rules": []
+    },
+    "Off": {
+      "rules": []
+    }
+  },
+  "teleprompter": {
+    "visible": false,
+    "width_px": 680,
+    "width_percent": null,
+    "height_px": 120,
+    "alignment": "center",
+    "padding_px": {
+      "top": 8,
+      "bottom": 10,
+      "left": 16,
+      "right": 16
+    },
+    "font_size_px": 15,
+    "line_height": 1.2,
+    "opacity": 0.88,
+    "click_through": true,
+    "active_note_index": 0,
+    "notes_dir": null
+  },
+  "screenshot": {
+    "save_to_disk": true,
+    "save_dir": "~/Pictures/StealthCaptures",
+    "copy_to_clipboard": true,
+    "exclude_stealth_actors": true
+  },
+  "notes": [
+    {
+      "id": "card-1",
+      "title": "Quick Intro",
+      "body": "- Introduce yourself\n- Summarize the goal"
+    }
+  ]
+}

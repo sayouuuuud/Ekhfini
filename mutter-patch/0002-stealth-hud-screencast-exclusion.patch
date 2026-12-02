@@ -1,0 +1,1736 @@
+diff --git a/clutter/clutter/clutter-actor.c b/clutter/clutter/clutter-actor.c
+index d19b239..6278cc9 100644
+--- a/clutter/clutter/clutter-actor.c
++++ b/clutter/clutter/clutter-actor.c
+@@ -552,6 +552,9 @@ typedef enum
+ 
+ struct _ClutterActorPrivate
+ {
++  ClutterScreencastExclusionFunc screencast_exclusion_func;
++  gboolean exclude_from_screencast;
++
+   ClutterContext *context;
+ 
+   /* Accessibility */
+@@ -811,6 +814,7 @@ enum
+   PROP_VISIBLE,
+   PROP_MAPPED,
+   PROP_REALIZED,
++  PROP_EXCLUDE_FROM_SCREENCAST,
+   PROP_REACTIVE,
+ 
+   PROP_PIVOT_POINT,
+@@ -876,6 +880,9 @@ enum
+   PROP_LAST
+ };
+ 
++/* The scene graph and all capture passes run on the compositor thread. */
++static unsigned int n_screencast_excluded_actors;
++
+ static GParamSpec *obj_props[PROP_LAST];
+ 
+ enum
+@@ -2184,15 +2191,23 @@ gboolean
+ clutter_actor_should_pick (ClutterActor       *self,
+                            ClutterPickContext *pick_context)
+ {
++  ClutterPickMode mode;
++
+   g_return_val_if_fail (CLUTTER_IS_ACTOR (self), FALSE);
+ 
+-  if (clutter_actor_is_mapped (self) &&
+-      clutter_actor_box_is_initialized (&self->priv->allocation) &&
+-      (clutter_pick_context_get_mode (pick_context) == CLUTTER_PICK_ALL ||
+-       clutter_actor_get_reactive (self)))
++  if (!clutter_actor_is_mapped (self) ||
++      !clutter_actor_box_is_initialized (&self->priv->allocation))
++    return FALSE;
++
++  mode = clutter_pick_context_get_mode (pick_context);
++  if (mode == CLUTTER_PICK_ALL || clutter_actor_get_reactive (self))
+     return TRUE;
+ 
+-  return FALSE;
++  /* Include non-reactive overlays without letting unrelated pass-through
++   * containers hide the exclusion underneath them.
++   */
++  return (mode == CLUTTER_PICK_SCREENCAST &&
++          clutter_actor_is_excluded_from_screencast (self));
+ }
+ 
+ static void
+@@ -3523,6 +3538,11 @@ clutter_actor_paint (ClutterActor        *self,
+   priv = self->priv;
+   priv->propagated_one_redraw = FALSE;
+ 
++  if (G_UNLIKELY (clutter_paint_context_get_paint_flags (paint_context) &
++                  CLUTTER_PAINT_FLAG_SCREEN_CAST_EXCLUDE) &&
++      clutter_actor_is_excluded_from_screencast (self))
++    return;
++
+   /* It's an important optimization that we consider painting of
+    * actors with 0 opacity to be a NOP... */
+   if (/* ignore top-levels, since they might be transparent */
+@@ -4772,6 +4792,10 @@ clutter_actor_set_property (GObject      *object,
+       clutter_actor_set_clip_to_allocation (actor, g_value_get_boolean (value));
+       break;
+ 
++    case PROP_EXCLUDE_FROM_SCREENCAST:
++      clutter_actor_set_exclude_from_screencast (actor, g_value_get_boolean (value));
++      break;
++
+     case PROP_REACTIVE:
+       clutter_actor_set_reactive (actor, g_value_get_boolean (value));
+       break;
+@@ -5155,6 +5179,10 @@ clutter_actor_get_property (GObject    *object,
+       }
+       break;
+ 
++    case PROP_EXCLUDE_FROM_SCREENCAST:
++      g_value_set_boolean (value, priv->exclude_from_screencast);
++      break;
++
+     case PROP_REACTIVE:
+       g_value_set_boolean (value, clutter_actor_get_reactive (actor));
+       break;
+@@ -5392,6 +5420,12 @@ clutter_actor_dispose (GObject *object)
+ 
+   maybe_unset_key_focus (self);
+ 
++  if (priv->exclude_from_screencast)
++    {
++      n_screencast_excluded_actors--;
++      priv->exclude_from_screencast = FALSE;
++    }
++
+   /* Stop the emission of any property change */
+   g_object_freeze_notify (object);
+ 
+@@ -6242,6 +6276,18 @@ clutter_actor_class_init (ClutterActorClass *klass)
+                           G_PARAM_STATIC_STRINGS |
+                           G_PARAM_EXPLICIT_NOTIFY);
+ 
++  /**
++   * ClutterActor:exclude-from-screencast:
++   *
++   * Omit this actor and its subtree from filtered screencast paints.
++   */
++  obj_props[PROP_EXCLUDE_FROM_SCREENCAST] =
++    g_param_spec_boolean ("exclude-from-screencast", NULL, NULL,
++                          FALSE,
++                          G_PARAM_READWRITE |
++                          G_PARAM_STATIC_STRINGS |
++                          G_PARAM_EXPLICIT_NOTIFY);
++
+   /**
+    * ClutterActor:reactive:
+    *
+@@ -12018,6 +12064,79 @@ clutter_actor_event (ClutterActor       *actor,
+   return retval;
+ }
+ 
++/**
++ * clutter_actor_get_exclude_from_screencast:
++ * @actor: a [class@Clutter.Actor]
++ *
++ * Returns: the actor's explicitly set screencast exclusion
++ */
++gboolean
++clutter_actor_get_exclude_from_screencast (ClutterActor *actor)
++{
++  g_return_val_if_fail (CLUTTER_IS_ACTOR (actor), FALSE);
++
++  return actor->priv->exclude_from_screencast;
++}
++
++/**
++ * clutter_actor_set_exclude_from_screencast:
++ * @actor: a [class@Clutter.Actor]
++ * @exclude: whether filtered screencasts should omit the actor
++ */
++void
++clutter_actor_set_exclude_from_screencast (ClutterActor *actor,
++                                          gboolean      exclude)
++{
++  ClutterActor *stage;
++
++  g_return_if_fail (CLUTTER_IS_ACTOR (actor));
++
++  exclude = !!exclude;
++  if (actor->priv->exclude_from_screencast == exclude ||
++      CLUTTER_ACTOR_IN_DESTRUCTION (actor))
++    return;
++
++  actor->priv->exclude_from_screencast = exclude;
++  if (exclude)
++    n_screencast_excluded_actors++;
++  else
++    n_screencast_excluded_actors--;
++
++  stage = clutter_actor_get_stage (actor);
++  if (stage)
++    clutter_actor_queue_redraw (stage);
++
++  g_object_notify_by_pspec (G_OBJECT (actor), obj_props[PROP_EXCLUDE_FROM_SCREENCAST]);
++}
++
++void
++clutter_actor_set_screencast_exclusion_func (ClutterActor                  *actor,
++                                             ClutterScreencastExclusionFunc func)
++{
++  actor->priv->screencast_exclusion_func = func;
++}
++
++gboolean
++clutter_actor_is_excluded_from_screencast (ClutterActor *actor)
++{
++  for (; actor; actor = clutter_actor_get_parent (actor))
++    {
++      ClutterActorPrivate *priv = actor->priv;
++
++      if (priv->exclude_from_screencast ||
++          (priv->screencast_exclusion_func && priv->screencast_exclusion_func (actor)))
++        return TRUE;
++    }
++
++  return FALSE;
++}
++
++gboolean
++clutter_actor_has_screencast_exclusions (void)
++{
++  return n_screencast_excluded_actors > 0;
++}
++
+ /**
+  * clutter_actor_set_reactive:
+  * @actor: a #ClutterActor
+diff --git a/clutter/clutter/clutter-actor.h b/clutter/clutter/clutter-actor.h
+index 4bf492e..ec4846f 100644
+--- a/clutter/clutter/clutter-actor.h
++++ b/clutter/clutter/clutter-actor.h
+@@ -613,6 +613,13 @@ CLUTTER_EXPORT
+ void                            clutter_actor_set_reactive                      (ClutterActor               *actor,
+                                                                                  gboolean                    reactive);
+ CLUTTER_EXPORT
++gboolean clutter_actor_get_exclude_from_screencast (ClutterActor *actor);
++
++CLUTTER_EXPORT
++void clutter_actor_set_exclude_from_screencast (ClutterActor *actor,
++                                                gboolean      exclude);
++
++CLUTTER_EXPORT
+ gboolean                        clutter_actor_get_reactive                      (ClutterActor               *actor);
+ CLUTTER_EXPORT
+ gboolean                        clutter_actor_has_key_focus                     (ClutterActor               *self);
+diff --git a/clutter/clutter/clutter-enums.h b/clutter/clutter/clutter-enums.h
+index 70da0dc..1b48cbb 100644
+--- a/clutter/clutter/clutter-enums.h
++++ b/clutter/clutter/clutter-enums.h
+@@ -721,6 +721,7 @@ typedef enum
+  * @CLUTTER_PICK_NONE: Do not paint any actor
+  * @CLUTTER_PICK_REACTIVE: Paint only the reactive actors
+  * @CLUTTER_PICK_ALL: Paint all actors
++ * @CLUTTER_PICK_SCREENCAST: Pick reactive and screencast-excluded actors
+  *
+  * Controls the paint cycle of the scene graph when in pick mode
+  */
+@@ -728,7 +729,8 @@ typedef enum
+ {
+   CLUTTER_PICK_NONE = 0,
+   CLUTTER_PICK_REACTIVE,
+-  CLUTTER_PICK_ALL
++  CLUTTER_PICK_ALL,
++  CLUTTER_PICK_SCREENCAST,
+ } ClutterPickMode;
+ 
+ /**
+diff --git a/clutter/clutter/clutter-mutter.h b/clutter/clutter/clutter-mutter.h
+index bbd3c2c..84500ae 100644
+--- a/clutter/clutter/clutter-mutter.h
++++ b/clutter/clutter/clutter-mutter.h
+@@ -80,6 +80,18 @@ CLUTTER_EXPORT
+ void clutter_stage_view_assign_next_scanout (ClutterStageView *stage_view,
+                                              CoglScanout      *scanout);
+ 
++typedef gboolean (*ClutterScreencastExclusionFunc) (ClutterActor *actor);
++
++CLUTTER_EXPORT
++void clutter_actor_set_screencast_exclusion_func (ClutterActor                  *actor,
++                                                 ClutterScreencastExclusionFunc func);
++
++CLUTTER_EXPORT
++gboolean clutter_actor_is_excluded_from_screencast (ClutterActor *actor);
++
++CLUTTER_EXPORT
++gboolean clutter_actor_has_screencast_exclusions (void);
++
+ CLUTTER_EXPORT
+ gboolean clutter_actor_has_damage (ClutterActor *actor);
+ 
+diff --git a/clutter/clutter/clutter-offscreen-effect.c b/clutter/clutter/clutter-offscreen-effect.c
+index 548e5cc..10ae797 100644
+--- a/clutter/clutter/clutter-offscreen-effect.c
++++ b/clutter/clutter/clutter-offscreen-effect.c
+@@ -108,6 +108,7 @@ typedef struct _ClutterOffscreenEffectPrivate
+   CoglOffscreen *offscreen;
+   CoglPipeline *pipeline;
+   CoglTexture *texture;
++  gboolean screencast_paint;
+ 
+   ClutterActor *actor;
+   ClutterActor *stage;
+@@ -578,6 +579,22 @@ clutter_offscreen_effect_paint (ClutterEffect           *effect,
+   ClutterEffectClass *parent_class =
+     CLUTTER_EFFECT_CLASS (clutter_offscreen_effect_parent_class);
+ 
++  gboolean screencast_paint =
++    (clutter_paint_context_get_paint_flags (paint_context) &
++     CLUTTER_PAINT_FLAG_SCREEN_CAST_EXCLUDE) != 0;
++
++  /* A local effect texture may contain an excluded descendant. Rebuild when
++   * switching paint domains, and never reuse filtered contents across frames.
++   */
++  if (priv->screencast_paint != screencast_paint)
++    {
++      g_clear_object (&priv->offscreen);
++      priv->screencast_paint = screencast_paint;
++    }
++
++  if (screencast_paint)
++    flags |= CLUTTER_EFFECT_PAINT_ACTOR_DIRTY;
++
+   if (flags & CLUTTER_EFFECT_PAINT_BYPASS_EFFECT)
+     {
+       add_actor_node (self, node, -1);
+diff --git a/clutter/clutter/clutter-paint-context.h b/clutter/clutter/clutter-paint-context.h
+index 321c86e..46f08af 100644
+--- a/clutter/clutter/clutter-paint-context.h
++++ b/clutter/clutter/clutter-paint-context.h
+@@ -34,6 +34,8 @@ typedef enum _ClutterPaintFlag
+   CLUTTER_PAINT_FLAG_NO_CURSORS = 1 << 0,
+   CLUTTER_PAINT_FLAG_FORCE_CURSORS = 1 << 1,
+   CLUTTER_PAINT_FLAG_CLEAR = 1 << 2,
++  CLUTTER_PAINT_FLAG_SCREEN_CAST_EXCLUDE = 1 << 3,
++  CLUTTER_PAINT_FLAG_SCREEN_CAST_CURSOR_OFFSET = 1 << 4,
+ } ClutterPaintFlag;
+ 
+ #define CLUTTER_TYPE_PAINT_CONTEXT (clutter_paint_context_get_type ())
+diff --git a/src/backends/meta-screen-cast-area-stream-src.c b/src/backends/meta-screen-cast-area-stream-src.c
+index ca6ceeb..78bda00 100644
+--- a/src/backends/meta-screen-cast-area-stream-src.c
++++ b/src/backends/meta-screen-cast-area-stream-src.c
+@@ -465,40 +465,16 @@ meta_screen_cast_area_stream_src_record_to_buffer (MetaScreenCastStreamSrc   *sr
+                                                    uint8_t                   *data,
+                                                    GError                   **error)
+ {
+-  MetaScreenCastAreaStreamSrc *area_src =
+-    META_SCREEN_CAST_AREA_STREAM_SRC (src);
+   MetaScreenCastStream *stream = meta_screen_cast_stream_src_get_stream (src);
+   MetaScreenCastAreaStream *area_stream = META_SCREEN_CAST_AREA_STREAM (stream);
+-  ClutterStage *stage;
+   MtkRectangle *area;
+   float scale;
+-  ClutterPaintFlag paint_flags = CLUTTER_PAINT_FLAG_CLEAR;
+ 
+-  stage = get_stage (area_src);
+   area = meta_screen_cast_area_stream_get_area (area_stream);
+   scale = meta_screen_cast_area_stream_get_scale (area_stream);
+ 
+-  switch (meta_screen_cast_stream_get_cursor_mode (stream))
+-    {
+-    case META_SCREEN_CAST_CURSOR_MODE_METADATA:
+-    case META_SCREEN_CAST_CURSOR_MODE_HIDDEN:
+-      paint_flags |= CLUTTER_PAINT_FLAG_NO_CURSORS;
+-      break;
+-    case META_SCREEN_CAST_CURSOR_MODE_EMBEDDED:
+-      paint_flags |= CLUTTER_PAINT_FLAG_FORCE_CURSORS;
+-      break;
+-    }
+-
+-  if (!clutter_stage_paint_to_buffer (stage, area, scale,
+-                                      data,
+-                                      stride,
+-                                      COGL_PIXEL_FORMAT_CAIRO_ARGB32_COMPAT,
+-                                      NULL,
+-                                      paint_flags,
+-                                      error))
+-    return FALSE;
+-
+-  return TRUE;
++  return meta_screen_cast_stream_src_paint_to_buffer (src, area, scale,
++                                                      data, stride, NULL, error);
+ }
+ 
+ static gboolean
+@@ -507,34 +483,16 @@ meta_screen_cast_area_stream_src_record_to_framebuffer (MetaScreenCastStreamSrc
+                                                         CoglFramebuffer           *framebuffer,
+                                                         GError                   **error)
+ {
+-  MetaScreenCastAreaStreamSrc *area_src =
+-    META_SCREEN_CAST_AREA_STREAM_SRC (src);
+   MetaScreenCastStream *stream = meta_screen_cast_stream_src_get_stream (src);
+   MetaScreenCastAreaStream *area_stream = META_SCREEN_CAST_AREA_STREAM (stream);
+-  MetaBackend *backend = get_backend (area_src);
+-  ClutterStage *stage;
+   MtkRectangle *area;
+   float scale;
+-  ClutterPaintFlag paint_flags = CLUTTER_PAINT_FLAG_CLEAR;
+ 
+-  stage = CLUTTER_STAGE (meta_backend_get_stage (backend));
+   area = meta_screen_cast_area_stream_get_area (area_stream);
+   scale = meta_screen_cast_area_stream_get_scale (area_stream);
+ 
+-  switch (meta_screen_cast_stream_get_cursor_mode (stream))
+-    {
+-    case META_SCREEN_CAST_CURSOR_MODE_METADATA:
+-    case META_SCREEN_CAST_CURSOR_MODE_HIDDEN:
+-      paint_flags |= CLUTTER_PAINT_FLAG_NO_CURSORS;
+-      break;
+-    case META_SCREEN_CAST_CURSOR_MODE_EMBEDDED:
+-      paint_flags |= CLUTTER_PAINT_FLAG_FORCE_CURSORS;
+-      break;
+-    }
+-  clutter_stage_paint_to_framebuffer (stage, framebuffer,
+-                                      area, scale,
+-                                      NULL,
+-                                      paint_flags);
++  meta_screen_cast_stream_src_paint_to_framebuffer (src, framebuffer, area,
++                                                    scale, NULL);
+ 
+   return TRUE;
+ }
+@@ -578,17 +536,6 @@ meta_screen_cast_area_stream_queue_follow_up (MetaScreenCastStreamSrc  *src,
+ }
+ 
+ static gboolean
+-should_cursor_metadata_be_set (MetaScreenCastAreaStreamSrc *area_src)
+-{
+-  MetaBackend *backend = get_backend (area_src);
+-  MetaCursorTracker *cursor_tracker =
+-    meta_backend_get_cursor_tracker (backend);
+-
+-  return (meta_cursor_tracker_get_pointer_visible (cursor_tracker) &&
+-          is_cursor_in_stream (area_src));
+-}
+-
+-static void
+ get_cursor_position (MetaScreenCastAreaStreamSrc *area_src,
+                      int                         *out_x,
+                      int                         *out_y)
+@@ -596,9 +543,6 @@ get_cursor_position (MetaScreenCastAreaStreamSrc *area_src,
+   MetaScreenCastStreamSrc *src = META_SCREEN_CAST_STREAM_SRC (area_src);
+   MetaScreenCastStream *stream = meta_screen_cast_stream_src_get_stream (src);
+   MetaScreenCastAreaStream *area_stream = META_SCREEN_CAST_AREA_STREAM (stream);
+-  MetaBackend *backend = get_backend (area_src);
+-  MetaCursorTracker *cursor_tracker =
+-    meta_backend_get_cursor_tracker (backend);
+   MtkRectangle *area;
+   float scale;
+   graphene_point_t cursor_position;
+@@ -606,7 +550,11 @@ get_cursor_position (MetaScreenCastAreaStreamSrc *area_src,
+   area = meta_screen_cast_area_stream_get_area (area_stream);
+   scale = meta_screen_cast_area_stream_get_scale (area_stream);
+ 
+-  meta_cursor_tracker_get_pointer (cursor_tracker, &cursor_position, NULL);
++  if (!meta_screen_cast_stream_src_get_visible_cursor (src,
++                                                       is_cursor_in_stream (area_src),
++                                                       &cursor_position))
++    return FALSE;
++
+   cursor_position.x -= area->x;
+   cursor_position.y -= area->y;
+   cursor_position.x *= scale;
+@@ -614,6 +562,8 @@ get_cursor_position (MetaScreenCastAreaStreamSrc *area_src,
+ 
+   *out_x = (int) roundf (cursor_position.x);
+   *out_y = (int) roundf (cursor_position.y);
++
++  return TRUE;
+ }
+ 
+ static gboolean
+@@ -622,18 +572,16 @@ meta_screen_cast_area_stream_src_is_cursor_metadata_valid (MetaScreenCastStreamS
+   MetaScreenCastAreaStreamSrc *area_src =
+     META_SCREEN_CAST_AREA_STREAM_SRC (src);
+ 
+-  if (should_cursor_metadata_be_set (area_src))
+-    {
+-      int x, y;
++  int x, y;
+ 
++  if (get_cursor_position (area_src, &x, &y))
++    {
+       if (!area_src->last_cursor_matadata.set)
+         return FALSE;
+ 
+       if (area_src->cursor_bitmap_invalid)
+         return FALSE;
+ 
+-      get_cursor_position (area_src, &x, &y);
+-
+       return (area_src->last_cursor_matadata.x == x &&
+               area_src->last_cursor_matadata.y == y);
+     }
+@@ -667,16 +615,15 @@ meta_screen_cast_area_stream_src_set_cursor_metadata (MetaScreenCastStreamSrc *s
+ 
+   cursor = meta_cursor_renderer_get_cursor (cursor_renderer);
+ 
+-  if (!should_cursor_metadata_be_set (area_src))
++  if (!get_cursor_position (area_src, &x, &y))
+     {
+       area_src->last_cursor_matadata.set = FALSE;
++      area_src->cursor_bitmap_invalid = TRUE;
+       meta_screen_cast_stream_src_unset_cursor_metadata (src,
+                                                          spa_meta_cursor);
+       return;
+     }
+ 
+-  get_cursor_position (area_src, &x, &y);
+-
+   area_src->last_cursor_matadata.set = TRUE;
+   area_src->last_cursor_matadata.x = x;
+   area_src->last_cursor_matadata.y = y;
+@@ -755,6 +702,7 @@ meta_screen_cast_area_stream_src_class_init (MetaScreenCastAreaStreamSrcClass *k
+   src_class->get_specs = meta_screen_cast_area_stream_src_get_specs;
+   src_class->enable = meta_screen_cast_area_stream_src_enable;
+   src_class->disable = meta_screen_cast_area_stream_src_disable;
++  src_class->filters_stage_content = TRUE;
+   src_class->record_to_buffer =
+     meta_screen_cast_area_stream_src_record_to_buffer;
+   src_class->record_to_framebuffer =
+diff --git a/src/backends/meta-screen-cast-monitor-stream-src.c b/src/backends/meta-screen-cast-monitor-stream-src.c
+index 8a20d17..2e5317c 100644
+--- a/src/backends/meta-screen-cast-monitor-stream-src.c
++++ b/src/backends/meta-screen-cast-monitor-stream-src.c
+@@ -588,47 +588,25 @@ meta_screen_cast_monitor_stream_src_record_to_buffer (MetaScreenCastStreamSrc
+ {
+   MetaScreenCastMonitorStreamSrc *monitor_src =
+     META_SCREEN_CAST_MONITOR_STREAM_SRC (src);
+-  MetaScreenCastStream *stream = meta_screen_cast_stream_src_get_stream (src);
+   MetaBackend *backend = get_backend (monitor_src);
+-  ClutterStage *stage;
+   MetaMonitor *monitor;
+   MetaLogicalMonitor *logical_monitor;
+   float scale;
+-  ClutterPaintFlag paint_flags = CLUTTER_PAINT_FLAG_CLEAR;
+   ClutterColorState *color_state;
+ 
+   monitor = get_monitor (monitor_src);
+   logical_monitor = meta_monitor_get_logical_monitor (monitor);
+-  stage = get_stage (monitor_src);
+ 
+   if (meta_backend_is_stage_views_scaled (backend))
+     scale = meta_logical_monitor_get_scale (logical_monitor);
+   else
+     scale = 1.0;
+ 
+-  switch (meta_screen_cast_stream_get_cursor_mode (stream))
+-    {
+-    case META_SCREEN_CAST_CURSOR_MODE_METADATA:
+-    case META_SCREEN_CAST_CURSOR_MODE_HIDDEN:
+-      paint_flags |= CLUTTER_PAINT_FLAG_NO_CURSORS;
+-      break;
+-    case META_SCREEN_CAST_CURSOR_MODE_EMBEDDED:
+-      paint_flags |= CLUTTER_PAINT_FLAG_FORCE_CURSORS;
+-      break;
+-    }
+-
+   color_state = meta_screen_cast_stream_src_get_color_state (src);
+ 
+-  if (!clutter_stage_paint_to_buffer (stage, &logical_monitor->rect, scale,
+-                                      data,
+-                                      stride,
+-                                      COGL_PIXEL_FORMAT_CAIRO_ARGB32_COMPAT,
+-                                      color_state,
+-                                      paint_flags,
+-                                      error))
+-    return FALSE;
+-
+-  return TRUE;
++  return meta_screen_cast_stream_src_paint_to_buffer (src, &logical_monitor->rect,
++                                                      scale, data, stride,
++                                                      color_state, error);
+ }
+ 
+ static gboolean
+@@ -710,10 +688,8 @@ meta_screen_cast_monitor_stream_src_record_to_framebuffer (MetaScreenCastStreamS
+ {
+   MetaScreenCastMonitorStreamSrc *monitor_src =
+     META_SCREEN_CAST_MONITOR_STREAM_SRC (src);
+-  MetaScreenCastStream *stream = meta_screen_cast_stream_src_get_stream (src);
+   MetaBackend *backend = get_backend (monitor_src);
+   MetaRenderer *renderer = meta_backend_get_renderer (backend);
+-  ClutterStage *stage = get_stage (monitor_src);
+   MetaMonitor *monitor;
+   MetaLogicalMonitor *logical_monitor;
+   MetaRendererView *renderer_view;
+@@ -738,7 +714,8 @@ meta_screen_cast_monitor_stream_src_record_to_framebuffer (MetaScreenCastStreamS
+   else
+     view_scale = 1.0;
+ 
+-  if (paint_phase == META_SCREEN_CAST_PAINT_PHASE_DETACHED)
++  if (paint_phase == META_SCREEN_CAST_PAINT_PHASE_DETACHED ||
++      meta_screen_cast_stream_src_needs_filtered_paint (src))
+     goto stage_paint;
+ 
+   outputs = meta_monitor_get_outputs (monitor);
+@@ -827,22 +804,9 @@ stage_paint:
+     {
+       MetaContext *context = meta_backend_get_context (backend);
+       MetaDebugControl *debug_control = meta_context_get_debug_control (context);
+-      ClutterPaintFlag paint_flags = CLUTTER_PAINT_FLAG_CLEAR;
+       g_autoptr (ClutterColorState) blending_color_state = NULL;
+       gboolean force_linear;
+ 
+-      switch (meta_screen_cast_stream_get_cursor_mode (stream))
+-        {
+-        case META_SCREEN_CAST_CURSOR_MODE_METADATA:
+-        case META_SCREEN_CAST_CURSOR_MODE_HIDDEN:
+-          paint_flags |= CLUTTER_PAINT_FLAG_NO_CURSORS;
+-          break;
+-
+-        case META_SCREEN_CAST_CURSOR_MODE_EMBEDDED:
+-          paint_flags |= CLUTTER_PAINT_FLAG_FORCE_CURSORS;
+-          break;
+-        }
+-
+       force_linear = meta_debug_control_is_linear_blending_forced (debug_control);
+ 
+       blending_color_state = clutter_color_state_get_blending (target_color_state,
+@@ -862,12 +826,11 @@ stage_paint:
+                                          error))
+             return FALSE;
+ 
+-          clutter_stage_paint_to_framebuffer (stage,
+-                                              blending_framebuffer,
+-                                              &logical_monitor_layout,
+-                                              view_scale,
+-                                              blending_color_state,
+-                                              paint_flags);
++          meta_screen_cast_stream_src_paint_to_framebuffer (src,
++                                                            blending_framebuffer,
++                                                            &logical_monitor_layout,
++                                                            view_scale,
++                                                            blending_color_state);
+           cogl_framebuffer_draw_textured_rectangle (framebuffer,
+                                                     blending_pipeline,
+                                                     -1, 1, 1, -1,
+@@ -876,12 +839,11 @@ stage_paint:
+         }
+       else
+         {
+-          clutter_stage_paint_to_framebuffer (stage,
+-                                              framebuffer,
+-                                              &logical_monitor_layout,
+-                                              view_scale,
+-                                              target_color_state,
+-                                              paint_flags);
++          meta_screen_cast_stream_src_paint_to_framebuffer (src,
++                                                            framebuffer,
++                                                            &logical_monitor_layout,
++                                                            view_scale,
++                                                            target_color_state);
+         }
+     }
+ 
+@@ -936,17 +898,6 @@ meta_screen_cast_monitor_stream_queue_follow_up (MetaScreenCastStreamSrc  *src,
+     }
+ }
+ 
+-static gboolean
+-should_cursor_metadata_be_set (MetaScreenCastMonitorStreamSrc *monitor_src)
+-{
+-  MetaBackend *backend = get_backend (monitor_src);
+-  MetaCursorTracker *cursor_tracker =
+-    meta_backend_get_cursor_tracker (backend);
+-
+-  return (meta_cursor_tracker_get_pointer_visible (cursor_tracker) &&
+-          is_cursor_in_stream (monitor_src));
+-}
+-
+ static float
+ get_view_scale (MetaScreenCastMonitorStreamSrc *monitor_src)
+ {
+@@ -963,14 +914,12 @@ get_view_scale (MetaScreenCastMonitorStreamSrc *monitor_src)
+     return 1.0;
+ }
+ 
+-static void
++static gboolean
+ get_cursor_position (MetaScreenCastMonitorStreamSrc *monitor_src,
+                      int                            *out_x,
+                      int                            *out_y)
+ {
+-  MetaBackend *backend = get_backend (monitor_src);
+-  MetaCursorTracker *cursor_tracker =
+-    meta_backend_get_cursor_tracker (backend);
++  MetaScreenCastStreamSrc *src = META_SCREEN_CAST_STREAM_SRC (monitor_src);
+   MetaMonitor *monitor;
+   MetaLogicalMonitor *logical_monitor;
+   MtkRectangle logical_monitor_layout;
+@@ -986,7 +935,11 @@ get_cursor_position (MetaScreenCastMonitorStreamSrc *monitor_src,
+ 
+   view_scale = get_view_scale (monitor_src);
+ 
+-  meta_cursor_tracker_get_pointer (cursor_tracker, &cursor_position, NULL);
++  if (!meta_screen_cast_stream_src_get_visible_cursor (src,
++                                                       is_cursor_in_stream (monitor_src),
++                                                       &cursor_position))
++    return FALSE;
++
+   cursor_position.x -= logical_monitor_rect.origin.x;
+   cursor_position.y -= logical_monitor_rect.origin.y;
+   cursor_position.x *= view_scale;
+@@ -994,6 +947,8 @@ get_cursor_position (MetaScreenCastMonitorStreamSrc *monitor_src,
+ 
+   *out_x = (int) roundf (cursor_position.x);
+   *out_y = (int) roundf (cursor_position.y);
++
++  return TRUE;
+ }
+ 
+ static void
+@@ -1018,16 +973,15 @@ meta_screen_cast_monitor_stream_src_set_cursor_metadata (MetaScreenCastStreamSrc
+ 
+   cursor = meta_cursor_renderer_get_cursor (cursor_renderer);
+ 
+-  if (!should_cursor_metadata_be_set (monitor_src))
++  if (!get_cursor_position (monitor_src, &x, &y))
+     {
+       monitor_src->last_cursor_matadata.set = FALSE;
++      monitor_src->cursor_bitmap_invalid = TRUE;
+       meta_screen_cast_stream_src_unset_cursor_metadata (src,
+                                                          spa_meta_cursor);
+       return;
+     }
+ 
+-  get_cursor_position (monitor_src, &x, &y);
+-
+   monitor_src->last_cursor_matadata.set = TRUE;
+   monitor_src->last_cursor_matadata.x = x;
+   monitor_src->last_cursor_matadata.y = y;
+@@ -1209,6 +1163,7 @@ meta_screen_cast_monitor_stream_src_class_init (MetaScreenCastMonitorStreamSrcCl
+   src_class->get_specs = meta_screen_cast_monitor_stream_src_get_specs;
+   src_class->enable = meta_screen_cast_monitor_stream_src_enable;
+   src_class->disable = meta_screen_cast_monitor_stream_src_disable;
++  src_class->filters_stage_content = TRUE;
+   src_class->record_to_buffer =
+     meta_screen_cast_monitor_stream_src_record_to_buffer;
+   src_class->record_to_framebuffer =
+diff --git a/src/backends/meta-screen-cast-stream-src.c b/src/backends/meta-screen-cast-stream-src.c
+index 14ad744..e07be11 100644
+--- a/src/backends/meta-screen-cast-stream-src.c
++++ b/src/backends/meta-screen-cast-stream-src.c
+@@ -42,6 +42,12 @@
+ 
+ #include "backends/meta-screen-cast-session.h"
+ #include "backends/meta-screen-cast-stream.h"
++#include "backends/meta-stage-private.h"
++#include "clutter/clutter-mutter.h"
++#include "core/display-private.h"
++#include "meta/display.h"
++#include "meta/meta-context.h"
++#include "meta/meta-cursor-tracker.h"
+ #include "core/meta-fraction.h"
+ 
+ #ifdef HAVE_NATIVE_BACKEND
+@@ -150,6 +156,9 @@ typedef struct _MetaScreenCastStreamSrcPrivate
+   MtkRectangle layout;
+   MtkRegion *damage;
+ 
++  graphene_point_t last_allowed_cursor;
++  gboolean has_last_allowed_cursor;
++
+   GHashTable *modifiers;
+ 
+   gboolean must_drive;
+@@ -538,7 +547,7 @@ void
+ meta_screen_cast_stream_src_unset_cursor_metadata (MetaScreenCastStreamSrc *src,
+                                                    struct spa_meta_cursor  *spa_meta_cursor)
+ {
+-  spa_meta_cursor->id = 0;
++  *spa_meta_cursor = (struct spa_meta_cursor) { 0 };
+ }
+ 
+ void
+@@ -1113,6 +1122,207 @@ dequeue_pw_buffer (MetaScreenCastStreamSrc  *src,
+   return buffer;
+ }
+ 
++static MetaBackend *
++get_stream_backend (MetaScreenCastStreamSrc *src)
++{
++  MetaScreenCastStream *stream = meta_screen_cast_stream_src_get_stream (src);
++  MetaScreenCastSession *session = meta_screen_cast_stream_get_session (stream);
++  MetaScreenCast *screen_cast = meta_screen_cast_session_get_screen_cast (session);
++
++  return meta_screen_cast_get_backend (screen_cast);
++}
++
++gboolean
++meta_screen_cast_stream_src_get_visible_cursor (MetaScreenCastStreamSrc *src,
++                                                 gboolean                 in_stream,
++                                                 graphene_point_t        *position)
++{
++  MetaScreenCastStreamSrcPrivate *priv =
++    meta_screen_cast_stream_src_get_instance_private (src);
++  MetaBackend *backend = get_stream_backend (src);
++  MetaDisplay *display = meta_context_get_display (meta_backend_get_context (backend));
++  MetaCursorTracker *tracker = meta_backend_get_cursor_tracker (backend);
++  MetaStage *stage = META_STAGE (meta_backend_get_stage (backend));
++  MetaScreencastCursorMode mode = meta_display_get_screencast_cursor_mode (display);
++  gboolean force = meta_display_get_force_freeze_screencast_cursor (display);
++  gboolean excluded;
++
++  if (!meta_cursor_tracker_get_pointer_visible (tracker))
++    return FALSE;
++
++  meta_cursor_tracker_get_pointer (tracker, position, NULL);
++  if (force)
++    {
++      graphene_rect_t bounds = mtk_rectangle_to_graphene_rect (&priv->layout);
++
++      if (meta_display_get_screencast_cursor_anchor (display, position))
++        return graphene_rect_contains_point (&bounds, position);
++    }
++
++  excluded = meta_stage_is_screencast_point_excluded (stage, position);
++  if (force || (excluded && mode == META_SCREENCAST_CURSOR_MODE_FREEZE))
++    {
++      if (!priv->has_last_allowed_cursor)
++        return FALSE;
++
++      *position = priv->last_allowed_cursor;
++      return TRUE;
++    }
++
++  if (!excluded)
++    {
++      priv->has_last_allowed_cursor = in_stream;
++      if (in_stream)
++        priv->last_allowed_cursor = *position;
++    }
++
++  return in_stream && (!excluded || mode == META_SCREENCAST_CURSOR_MODE_NORMAL);
++}
++
++gboolean
++meta_screen_cast_stream_src_needs_filtered_paint (MetaScreenCastStreamSrc *src)
++{
++  MetaScreenCastStream *stream = meta_screen_cast_stream_src_get_stream (src);
++  MetaBackend *backend;
++  MetaDisplay *display;
++  MetaCursorTracker *tracker;
++  graphene_rect_t stream_rect;
++  graphene_point_t point;
++
++  if (meta_stage_has_screencast_exclusions ())
++    return TRUE;
++
++  if (meta_screen_cast_stream_get_cursor_mode (stream) !=
++      META_SCREEN_CAST_CURSOR_MODE_EMBEDDED)
++    return FALSE;
++
++  backend = get_stream_backend (src);
++  display = meta_context_get_display (meta_backend_get_context (backend));
++  if (meta_display_get_force_freeze_screencast_cursor (display))
++    return TRUE;
++
++  /* Preserve the native blit path while keeping the freeze position current. */
++  if (meta_display_get_screencast_cursor_mode (display) ==
++      META_SCREENCAST_CURSOR_MODE_FREEZE)
++    {
++      MetaScreenCastStreamSrcPrivate *priv =
++        meta_screen_cast_stream_src_get_instance_private (src);
++      tracker = meta_backend_get_cursor_tracker (backend);
++      meta_cursor_tracker_get_pointer (tracker, &point, NULL);
++      stream_rect = mtk_rectangle_to_graphene_rect (&priv->layout);
++      meta_screen_cast_stream_src_get_visible_cursor (
++        src, graphene_rect_contains_point (&stream_rect, &point), &point);
++    }
++
++  return FALSE;
++}
++
++static ClutterPaintFlag
++get_capture_paint_flags (MetaScreenCastStreamSrc *src,
++                         const MtkRectangle      *rect,
++                         graphene_point_t        *cursor_offset)
++{
++  MetaScreenCastStream *stream = meta_screen_cast_stream_src_get_stream (src);
++  ClutterPaintFlag flags = CLUTTER_PAINT_FLAG_CLEAR;
++  MetaBackend *backend;
++  MetaDisplay *display;
++  MetaCursorTracker *tracker;
++  graphene_rect_t stream_rect;
++  graphene_point_t current, painted;
++  gboolean should_filter;
++
++  should_filter = meta_stage_has_screencast_exclusions ();
++  if (should_filter)
++    flags |= CLUTTER_PAINT_FLAG_SCREEN_CAST_EXCLUDE;
++
++  if (meta_screen_cast_stream_get_cursor_mode (stream) !=
++      META_SCREEN_CAST_CURSOR_MODE_EMBEDDED)
++    return flags | CLUTTER_PAINT_FLAG_NO_CURSORS;
++
++  backend = get_stream_backend (src);
++  display = meta_context_get_display (meta_backend_get_context (backend));
++  if (!meta_display_get_force_freeze_screencast_cursor (display) &&
++      meta_display_get_screencast_cursor_mode (display) ==
++        META_SCREENCAST_CURSOR_MODE_NORMAL)
++    {
++      if (should_filter)
++        {
++          tracker = meta_backend_get_cursor_tracker (backend);
++          meta_cursor_tracker_get_pointer (tracker, &current, NULL);
++          stream_rect = mtk_rectangle_to_graphene_rect (rect);
++          meta_screen_cast_stream_src_get_visible_cursor (
++            src, graphene_rect_contains_point (&stream_rect, &current), &painted);
++        }
++
++      return flags | CLUTTER_PAINT_FLAG_FORCE_CURSORS;
++    }
++
++  tracker = meta_backend_get_cursor_tracker (backend);
++  meta_cursor_tracker_get_pointer (tracker, &current, NULL);
++  stream_rect = mtk_rectangle_to_graphene_rect (rect);
++  if (!meta_screen_cast_stream_src_get_visible_cursor (
++        src, graphene_rect_contains_point (&stream_rect, &current), &painted))
++    return flags | CLUTTER_PAINT_FLAG_NO_CURSORS;
++
++  if (graphene_point_equal (&current, &painted))
++    return flags | CLUTTER_PAINT_FLAG_FORCE_CURSORS;
++
++  cursor_offset->x = painted.x - current.x;
++  cursor_offset->y = painted.y - current.y;
++
++  return flags | CLUTTER_PAINT_FLAG_FORCE_CURSORS |
++         CLUTTER_PAINT_FLAG_SCREEN_CAST_CURSOR_OFFSET;
++}
++
++void
++meta_screen_cast_stream_src_paint_to_framebuffer (MetaScreenCastStreamSrc *src,
++                                                  CoglFramebuffer         *framebuffer,
++                                                  const MtkRectangle      *rect,
++                                                  float                    scale,
++                                                  ClutterColorState       *color_state)
++{
++  MetaStage *stage = META_STAGE (meta_backend_get_stage (get_stream_backend (src)));
++  graphene_point_t offset, previous_offset;
++  ClutterPaintFlag flags = get_capture_paint_flags (src, rect, &offset);
++
++  if (flags & CLUTTER_PAINT_FLAG_SCREEN_CAST_CURSOR_OFFSET)
++    previous_offset = meta_stage_set_screencast_cursor_offset (stage, &offset);
++
++  clutter_stage_paint_to_framebuffer (CLUTTER_STAGE (stage), framebuffer,
++                                      rect, scale, color_state, flags);
++
++  if (flags & CLUTTER_PAINT_FLAG_SCREEN_CAST_CURSOR_OFFSET)
++    meta_stage_set_screencast_cursor_offset (stage, &previous_offset);
++}
++
++gboolean
++meta_screen_cast_stream_src_paint_to_buffer (MetaScreenCastStreamSrc *src,
++                                             const MtkRectangle      *rect,
++                                             float                    scale,
++                                             uint8_t                 *data,
++                                             int                      stride,
++                                             ClutterColorState       *color_state,
++                                             GError                 **error)
++{
++  MetaStage *stage = META_STAGE (meta_backend_get_stage (get_stream_backend (src)));
++  graphene_point_t offset, previous_offset;
++  ClutterPaintFlag flags = get_capture_paint_flags (src, rect, &offset);
++  gboolean success;
++
++  if (flags & CLUTTER_PAINT_FLAG_SCREEN_CAST_CURSOR_OFFSET)
++    previous_offset = meta_stage_set_screencast_cursor_offset (stage, &offset);
++
++  success = clutter_stage_paint_to_buffer (CLUTTER_STAGE (stage), rect, scale,
++                                           data, stride,
++                                           COGL_PIXEL_FORMAT_CAIRO_ARGB32_COMPAT,
++                                           color_state, flags, error);
++
++  if (flags & CLUTTER_PAINT_FLAG_SCREEN_CAST_CURSOR_OFFSET)
++    meta_stage_set_screencast_cursor_offset (stage, &previous_offset);
++
++  return success;
++}
++
+ void
+ meta_screen_cast_stream_src_accumulate_damage (MetaScreenCastStreamSrc  *src,
+                                                MetaScreenCastRecordFlag  flags,
+@@ -1122,6 +1332,11 @@ meta_screen_cast_stream_src_accumulate_damage (MetaScreenCastStreamSrc  *src,
+     meta_screen_cast_stream_src_get_instance_private (src);
+   MtkRectangle *layout = &priv->layout;
+ 
++  if (redraw_clip &&
++      META_SCREEN_CAST_STREAM_SRC_GET_CLASS (src)->filters_stage_content &&
++      meta_stage_has_screencast_exclusions ())
++    redraw_clip = NULL;
++
+   if (!redraw_clip)
+     {
+       if (!(flags & META_SCREEN_CAST_RECORD_FLAG_CURSOR_ONLY))
+@@ -1387,6 +1602,10 @@ meta_screen_cast_stream_src_enable (MetaScreenCastStreamSrc *src)
+ 
+   priv->is_enabled = TRUE;
+ 
++  if (META_SCREEN_CAST_STREAM_SRC_GET_CLASS (src)->filters_stage_content)
++    meta_stage_add_filtered_stream (
++      META_STAGE (meta_backend_get_stage (get_stream_backend (src))));
++
+   META_SCREEN_CAST_STREAM_SRC_GET_CLASS (src)->enable (src);
+ }
+ 
+@@ -1398,6 +1617,12 @@ meta_screen_cast_stream_src_disable (MetaScreenCastStreamSrc *src)
+ 
+   META_SCREEN_CAST_STREAM_SRC_GET_CLASS (src)->disable (src);
+ 
++  if (META_SCREEN_CAST_STREAM_SRC_GET_CLASS (src)->filters_stage_content)
++    meta_stage_remove_filtered_stream (
++      META_STAGE (meta_backend_get_stage (get_stream_backend (src))));
++
++  priv->has_last_allowed_cursor = FALSE;
++
+   priv->is_enabled = FALSE;
+ }
+ 
+@@ -2718,6 +2943,7 @@ meta_screen_cast_stream_src_set_property (GObject      *object,
+           g_autoptr (MtkRegion) region = NULL;
+ 
+           priv->layout = *layout;
++          priv->has_last_allowed_cursor = FALSE;
+           region = mtk_region_create_rectangle (layout);
+           meta_screen_cast_stream_src_accumulate_damage (src, flag, region);
+         }
+diff --git a/src/backends/meta-screen-cast-stream-src.h b/src/backends/meta-screen-cast-stream-src.h
+index 54d79c7..bf3d09f 100644
+--- a/src/backends/meta-screen-cast-stream-src.h
++++ b/src/backends/meta-screen-cast-stream-src.h
+@@ -77,6 +77,8 @@ struct _MetaScreenCastStreamSrcClass
+ {
+   GObjectClass parent_class;
+ 
++  gboolean filters_stage_content;
++
+   gboolean (* get_specs) (MetaScreenCastStreamSrc *src,
+                           int                     *width,
+                           int                     *height,
+@@ -117,6 +119,26 @@ struct _MetaScreenCastStreamSrcClass
+                         const char              *value);
+ };
+ 
++gboolean meta_screen_cast_stream_src_needs_filtered_paint (MetaScreenCastStreamSrc *src);
++
++gboolean meta_screen_cast_stream_src_get_visible_cursor (MetaScreenCastStreamSrc *src,
++                                                          gboolean                 in_stream,
++                                                          graphene_point_t        *position);
++
++void meta_screen_cast_stream_src_paint_to_framebuffer (MetaScreenCastStreamSrc *src,
++                                                       CoglFramebuffer         *framebuffer,
++                                                       const MtkRectangle      *rect,
++                                                       float                    scale,
++                                                       ClutterColorState       *color_state);
++
++gboolean meta_screen_cast_stream_src_paint_to_buffer (MetaScreenCastStreamSrc *src,
++                                                      const MtkRectangle      *rect,
++                                                      float                    scale,
++                                                      uint8_t                 *data,
++                                                      int                      stride,
++                                                      ClutterColorState       *color_state,
++                                                      GError                 **error);
++
+ void meta_screen_cast_stream_src_close (MetaScreenCastStreamSrc *src);
+ 
+ gboolean meta_screen_cast_stream_src_is_enabled (MetaScreenCastStreamSrc *src);
+diff --git a/src/backends/meta-stage-private.h b/src/backends/meta-stage-private.h
+index 86bc626..267e73e 100644
+--- a/src/backends/meta-stage-private.h
++++ b/src/backends/meta-stage-private.h
+@@ -75,4 +75,18 @@ void meta_stage_remove_watch (MetaStage      *stage,
+ 
+ void meta_stage_rebuild_views (MetaStage *stage);
+ 
++gboolean meta_stage_has_screencast_exclusions (void);
++
++gboolean meta_stage_is_screencast_point_excluded (MetaStage              *stage,
++                                                  const graphene_point_t *point);
++
++void meta_stage_add_filtered_stream (MetaStage *stage);
++
++void meta_stage_remove_filtered_stream (MetaStage *stage);
++
++gboolean meta_stage_is_screencast_scanout_inhibited (MetaStage *stage);
++
++graphene_point_t meta_stage_set_screencast_cursor_offset (MetaStage              *stage,
++                                                          const graphene_point_t *offset);
++
+ G_END_DECLS
+diff --git a/src/backends/meta-stage.c b/src/backends/meta-stage.c
+index c4f399a..1d4f58f 100644
+--- a/src/backends/meta-stage.c
++++ b/src/backends/meta-stage.c
+@@ -25,6 +25,7 @@
+ #include "backends/meta-backend-private.h"
+ #include "backends/meta-cursor-tracker-private.h"
+ #include "clutter/clutter-mutter.h"
++#include "core/window-private.h"
+ #include "meta/meta-backend.h"
+ #include "meta/meta-monitor-manager.h"
+ #include "meta/util.h"
+@@ -65,6 +66,9 @@ struct _MetaStage
+   GPtrArray *watchers[META_N_WATCH_MODES];
+ 
+   GList *overlays;
++
++  unsigned int n_filtered_streams;
++  graphene_point_t screencast_cursor_offset;
+ };
+ 
+ G_DEFINE_TYPE (MetaStage, meta_stage, CLUTTER_TYPE_STAGE);
+@@ -158,6 +162,7 @@ meta_overlay_paint (MetaOverlay         *overlay,
+   MetaOverlayViewState *view_state = NULL;
+   CoglFramebuffer *framebuffer;
+   gboolean should_paint_any, should_paint;
++  graphene_rect_t rect;
+ 
+   view = clutter_paint_context_get_stage_view (paint_context);
+   if (view)
+@@ -185,15 +190,21 @@ meta_overlay_paint (MetaOverlay         *overlay,
+       return;
+     }
+ 
++  rect = overlay->current_rect;
++  if (clutter_paint_context_get_paint_flags (paint_context) &
++      CLUTTER_PAINT_FLAG_SCREEN_CAST_CURSOR_OFFSET)
++    {
++      rect.origin.x += overlay->stage->screencast_cursor_offset.x;
++      rect.origin.y += overlay->stage->screencast_cursor_offset.y;
++    }
++
+   framebuffer = clutter_paint_context_get_framebuffer (paint_context);
+   cogl_framebuffer_draw_rectangle (framebuffer,
+                                    overlay->pipeline,
+-                                   overlay->current_rect.origin.x,
+-                                   overlay->current_rect.origin.y,
+-                                   (overlay->current_rect.origin.x +
+-                                    overlay->current_rect.size.width),
+-                                   (overlay->current_rect.origin.y +
+-                                    overlay->current_rect.size.height));
++                                   rect.origin.x,
++                                   rect.origin.y,
++                                   rect.origin.x + rect.size.width,
++                                   rect.origin.y + rect.size.height);
+ 
+   if (view_state)
+     {
+@@ -572,3 +583,56 @@ meta_stage_rebuild_views (MetaStage *stage)
+                   (GFunc) meta_overlay_invalidate_views,
+                   NULL);
+ }
++
++gboolean
++meta_stage_has_screencast_exclusions (void)
++{
++  return (clutter_actor_has_screencast_exclusions () ||
++          meta_window_has_screencast_exclusions ());
++}
++
++gboolean
++meta_stage_is_screencast_point_excluded (MetaStage              *stage,
++                                         const graphene_point_t *point)
++{
++  ClutterActor *actor;
++
++  if (!meta_stage_has_screencast_exclusions ())
++    return FALSE;
++
++  actor = clutter_stage_get_actor_at_pos (CLUTTER_STAGE (stage),
++                                          CLUTTER_PICK_SCREENCAST,
++                                          point->x, point->y);
++  return clutter_actor_is_excluded_from_screencast (actor);
++}
++
++void
++meta_stage_add_filtered_stream (MetaStage *stage)
++{
++  stage->n_filtered_streams++;
++}
++
++void
++meta_stage_remove_filtered_stream (MetaStage *stage)
++{
++  g_return_if_fail (stage->n_filtered_streams > 0);
++
++  stage->n_filtered_streams--;
++}
++
++gboolean
++meta_stage_is_screencast_scanout_inhibited (MetaStage *stage)
++{
++  return stage->n_filtered_streams > 0 && meta_stage_has_screencast_exclusions ();
++}
++
++graphene_point_t
++meta_stage_set_screencast_cursor_offset (MetaStage              *stage,
++                                        const graphene_point_t *offset)
++{
++  graphene_point_t previous_offset = stage->screencast_cursor_offset;
++
++  stage->screencast_cursor_offset = *offset;
++
++  return previous_offset;
++}
+diff --git a/src/compositor/meta-compositor-view-native.c b/src/compositor/meta-compositor-view-native.c
+index b2c51a5..c6dda2d 100644
+--- a/src/compositor/meta-compositor-view-native.c
++++ b/src/compositor/meta-compositor-view-native.c
+@@ -26,6 +26,7 @@
+ #include "compositor/meta-compositor-view-native.h"
+ 
+ #include "backends/meta-crtc.h"
++#include "backends/meta-stage-private.h"
+ #include "backends/native/meta-crtc-kms.h"
+ #include "backends/native/meta-onscreen-native.h"
+ #include "clutter/clutter.h"
+@@ -282,6 +283,10 @@ find_scanout_candidate (MetaCompositorView  *compositor_view,
+   if (meta_get_debug_paint_flags () & META_DEBUG_PAINT_DISABLE_DIRECT_SCANOUT)
+     return FALSE;
+ 
++  if (meta_stage_is_screencast_scanout_inhibited (
++        META_STAGE (meta_compositor_get_stage (compositor))))
++    return FALSE;
++
+ 
+   surface_actor = find_candidate (compositor_view,
+                                   compositor,
+diff --git a/src/compositor/meta-cullable.c b/src/compositor/meta-cullable.c
+index 6e55809..0358a24 100644
+--- a/src/compositor/meta-cullable.c
++++ b/src/compositor/meta-cullable.c
+@@ -23,6 +23,7 @@
+ 
+ #include "config.h"
+ 
++#include "backends/meta-stage-private.h"
+ #include "clutter/clutter-mutter.h"
+ #include "compositor/clutter-utils.h"
+ #include "compositor/meta-cullable.h"
+@@ -85,6 +86,19 @@ cull_out_children_common (MetaCullable    *cullable,
+   ClutterActor *actor = CLUTTER_ACTOR (cullable);
+   ClutterActor *child;
+   ClutterActorIter iter;
++  gboolean filter_excluded = FALSE;
++
++  /* Surface damage and frame callbacks also use unobscured regions.
++   * Include windows visible only in the filtered stream in that accounting.
++   */
++  if (method == meta_cullable_cull_unobscured &&
++      meta_stage_has_screencast_exclusions ())
++    {
++      ClutterActor *stage = clutter_actor_get_stage (actor);
++
++      filter_excluded = stage &&
++        meta_stage_is_screencast_scanout_inhibited (META_STAGE (stage));
++    }
+ 
+   clutter_actor_iter_init (&iter, actor);
+   while (clutter_actor_iter_prev (&iter, &child))
+@@ -99,6 +113,10 @@ cull_out_children_common (MetaCullable    *cullable,
+       if (needs_culling && !clutter_actor_is_visible (child))
+         needs_culling = FALSE;
+ 
++      if (needs_culling && filter_excluded &&
++          clutter_actor_is_excluded_from_screencast (child))
++        needs_culling = FALSE;
++
+       /* If an actor has effects applied, then that can change the area
+        * it paints and the opacity, so we no longer can figure out what
+        * portion of the actor is obscured and what portion of the screen
+diff --git a/src/compositor/meta-window-actor.c b/src/compositor/meta-window-actor.c
+index f09659b..325c5df 100644
+--- a/src/compositor/meta-window-actor.c
++++ b/src/compositor/meta-window-actor.c
+@@ -24,6 +24,7 @@
+ #include <string.h>
+ 
+ #include "backends/meta-screen-cast-window.h"
++#include "clutter/clutter-mutter.h"
+ #include "compositor/compositor-private.h"
+ #include "compositor/meta-shaped-texture-private.h"
+ #include "compositor/meta-surface-actor.h"
+@@ -600,6 +601,14 @@ on_stage_views_changed (MetaWindowActor *self)
+   meta_compositor_window_actor_stage_views_changed (priv->compositor);
+ }
+ 
++static gboolean
++meta_window_actor_is_excluded_from_screencast (ClutterActor *actor)
++{
++  MetaWindow *window = meta_window_actor_get_meta_window (META_WINDOW_ACTOR (actor));
++
++  return meta_window_is_excluded_from_screencast (window);
++}
++
+ static void
+ meta_window_actor_constructed (GObject *object)
+ {
+@@ -610,6 +619,9 @@ meta_window_actor_constructed (GObject *object)
+ 
+   priv->compositor = window->display->compositor;
+ 
++  clutter_actor_set_screencast_exclusion_func (CLUTTER_ACTOR (self),
++                                               meta_window_actor_is_excluded_from_screencast);
++
+   priv->stage_views_changed_id =
+     g_signal_connect (self,
+                       "stage-views-changed",
+diff --git a/src/compositor/meta-window-group.c b/src/compositor/meta-window-group.c
+index 0b29409..155e36f 100644
+--- a/src/compositor/meta-window-group.c
++++ b/src/compositor/meta-window-group.c
+@@ -62,6 +62,11 @@ meta_window_group_paint (ClutterActor        *actor,
+   g_autoptr (MtkRegion) clip_region = NULL;
+   graphene_matrix_t stage_to_actor;
+ 
++  /* The visible stage's opaque regions do not describe this paint. */
++  if (G_UNLIKELY (clutter_paint_context_get_paint_flags (paint_context) &
++                  CLUTTER_PAINT_FLAG_SCREEN_CAST_EXCLUDE))
++    goto fail;
++
+   redraw_clip = clutter_paint_context_get_redraw_clip (paint_context);
+   if (!redraw_clip)
+     goto fail;
+diff --git a/src/core/display-private.h b/src/core/display-private.h
+index af80a29..ee89368 100644
+--- a/src/core/display-private.h
++++ b/src/core/display-private.h
+@@ -329,3 +329,6 @@ void meta_display_maybe_update_sticky_mouse_focus (MetaDisplay *display);
+ 
+ void meta_display_handle_sticky_mouse_focus_event (MetaDisplay        *display,
+                                                    const ClutterEvent *event);
++
++gboolean meta_display_get_screencast_cursor_anchor (MetaDisplay       *display,
++                                                    graphene_point_t  *position);
+diff --git a/src/core/display.c b/src/core/display.c
+index 45f8080..bacee27 100644
+--- a/src/core/display.c
++++ b/src/core/display.c
+@@ -130,6 +130,11 @@ typedef struct _MetaDisplayPrivate
+ 
+   gboolean enable_input_capture;
+ 
++  MetaScreencastCursorMode screencast_cursor_mode;
++  gboolean force_freeze_screencast_cursor;
++  graphene_point_t screencast_cursor_anchor;
++  gboolean has_screencast_cursor_anchor;
++
+   MetaWindow *pointer_window;
+   gulong pointer_window_unmanaging_handler_id;
+ 
+@@ -192,6 +197,8 @@ enum
+ 
+   PROP_COMPOSITOR_MODIFIERS,
+   PROP_FOCUS_WINDOW,
++  PROP_SCREENCAST_CURSOR_MODE,
++  PROP_FORCE_FREEZE_SCREENCAST_CURSOR,
+ 
+   N_PROPS
+ };
+@@ -240,6 +247,116 @@ wayland_compositor_from_display (MetaDisplay *display)
+   return meta_context_get_wayland_compositor (context);
+ }
+ 
++/**
++ * meta_display_get_screencast_cursor_mode:
++ * @display: a [class@Meta.Display]
++ *
++ * Returns: the cursor policy for monitor and area screencasts
++ */
++MetaScreencastCursorMode
++meta_display_get_screencast_cursor_mode (MetaDisplay *display)
++{
++  MetaDisplayPrivate *priv = meta_display_get_instance_private (display);
++
++  return priv->screencast_cursor_mode;
++}
++
++static void
++queue_screencast_redraw (MetaDisplay *display)
++{
++  MetaBackend *backend = meta_context_get_backend (meta_display_get_context (display));
++  ClutterActor *stage = meta_backend_get_stage (backend);
++
++  if (stage)
++    clutter_actor_queue_redraw (stage);
++}
++
++/**
++ * meta_display_set_screencast_cursor_mode:
++ * @display: a [class@Meta.Display]
++ * @mode: the cursor policy for monitor and area screencasts
++ */
++void
++meta_display_set_screencast_cursor_mode (MetaDisplay              *display,
++                                         MetaScreencastCursorMode  mode)
++{
++  MetaDisplayPrivate *priv = meta_display_get_instance_private (display);
++
++  g_return_if_fail (mode >= META_SCREENCAST_CURSOR_MODE_NORMAL &&
++                    mode <= META_SCREENCAST_CURSOR_MODE_HIDE);
++
++  if (priv->screencast_cursor_mode == mode)
++    return;
++
++  priv->screencast_cursor_mode = mode;
++  queue_screencast_redraw (display);
++  g_object_notify_by_pspec (G_OBJECT (display), obj_props[PROP_SCREENCAST_CURSOR_MODE]);
++}
++
++/**
++ * meta_display_get_force_freeze_screencast_cursor:
++ * @display: a [class@Meta.Display]
++ *
++ * Returns: whether the temporary screencast cursor freeze is active
++ */
++gboolean
++meta_display_get_force_freeze_screencast_cursor (MetaDisplay *display)
++{
++  MetaDisplayPrivate *priv = meta_display_get_instance_private (display);
++
++  return priv->force_freeze_screencast_cursor;
++}
++
++gboolean
++meta_display_get_screencast_cursor_anchor (MetaDisplay      *display,
++                                           graphene_point_t *position)
++{
++  MetaDisplayPrivate *priv = meta_display_get_instance_private (display);
++
++  if (!priv->has_screencast_cursor_anchor)
++    return FALSE;
++
++  *position = priv->screencast_cursor_anchor;
++  return TRUE;
++}
++
++/**
++ * meta_display_set_force_freeze_screencast_cursor:
++ * @display: a [class@Meta.Display]
++ * @force: whether to freeze the cursor in monitor and area screencasts
++ */
++void
++meta_display_set_force_freeze_screencast_cursor (MetaDisplay *display,
++                                                gboolean     force)
++{
++  MetaDisplayPrivate *priv = meta_display_get_instance_private (display);
++
++  force = !!force;
++  if (priv->force_freeze_screencast_cursor == force)
++    return;
++
++  priv->force_freeze_screencast_cursor = force;
++  priv->has_screencast_cursor_anchor = FALSE;
++  if (force)
++    {
++      MetaBackend *backend = meta_context_get_backend (meta_display_get_context (display));
++      MetaCursorTracker *tracker = meta_backend_get_cursor_tracker (backend);
++      MetaStage *stage = META_STAGE (meta_backend_get_stage (backend));
++      graphene_point_t position;
++
++      meta_cursor_tracker_get_pointer (tracker, &position, NULL);
++      if (meta_cursor_tracker_get_pointer_visible (tracker) &&
++          !meta_stage_is_screencast_point_excluded (stage, &position))
++        {
++          priv->screencast_cursor_anchor = position;
++          priv->has_screencast_cursor_anchor = TRUE;
++        }
++    }
++
++  queue_screencast_redraw (display);
++  g_object_notify_by_pspec (G_OBJECT (display), obj_props[PROP_FORCE_FREEZE_SCREENCAST_CURSOR]);
++}
++
+ static void
+ meta_display_get_property(GObject         *object,
+                           guint            prop_id,
+@@ -256,6 +373,12 @@ meta_display_get_property(GObject         *object,
+     case PROP_FOCUS_WINDOW:
+       g_value_set_object (value, display->focus_window);
+       break;
++    case PROP_SCREENCAST_CURSOR_MODE:
++      g_value_set_enum (value, meta_display_get_screencast_cursor_mode (display));
++      break;
++    case PROP_FORCE_FREEZE_SCREENCAST_CURSOR:
++      g_value_set_boolean (value, meta_display_get_force_freeze_screencast_cursor (display));
++      break;
+     default:
+       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+       break;
+@@ -268,8 +391,16 @@ meta_display_set_property(GObject         *object,
+                           const GValue    *value,
+                           GParamSpec      *pspec)
+ {
++  MetaDisplay *display = META_DISPLAY (object);
++
+   switch (prop_id)
+     {
++    case PROP_SCREENCAST_CURSOR_MODE:
++      meta_display_set_screencast_cursor_mode (display, g_value_get_enum (value));
++      break;
++    case PROP_FORCE_FREEZE_SCREENCAST_CURSOR:
++      meta_display_set_force_freeze_screencast_cursor (display, g_value_get_boolean (value));
++      break;
+     default:
+       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+       break;
+@@ -533,6 +664,27 @@ meta_display_class_init (MetaDisplayClass *klass)
+     g_param_spec_object ("focus-window", NULL, NULL,
+                          META_TYPE_WINDOW,
+                          G_PARAM_READABLE);
++  /**
++   * MetaDisplay:screencast-cursor-mode:
++   *
++   * Cursor policy for monitor and area screencasts.
++   */
++  obj_props[PROP_SCREENCAST_CURSOR_MODE] =
++    g_param_spec_enum ("screencast-cursor-mode", NULL, NULL,
++                       META_TYPE_SCREENCAST_CURSOR_MODE,
++                       META_SCREENCAST_CURSOR_MODE_NORMAL,
++                       G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS |
++                       G_PARAM_EXPLICIT_NOTIFY);
++  /**
++   * MetaDisplay:force-freeze-screencast-cursor:
++   *
++   * Temporarily hold the most recent allowed cursor position in the stream.
++   */
++  obj_props[PROP_FORCE_FREEZE_SCREENCAST_CURSOR] =
++    g_param_spec_boolean ("force-freeze-screencast-cursor", NULL, NULL,
++                          FALSE,
++                          G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS |
++                          G_PARAM_EXPLICIT_NOTIFY);
+   g_object_class_install_properties (object_class, N_PROPS, obj_props);
+ }
+ 
+diff --git a/src/core/window-private.h b/src/core/window-private.h
+index 2441d4d..fa59185 100644
+--- a/src/core/window-private.h
++++ b/src/core/window-private.h
+@@ -953,3 +953,7 @@ void meta_window_set_target_monitor (MetaWindow         *window,
+ 
+ void meta_window_set_target_monitor_from_number (MetaWindow *window,
+                                                  int         number);
++
++gboolean meta_window_has_screencast_exclusions (void);
++
++gboolean meta_window_is_excluded_from_screencast (MetaWindow *window);
+diff --git a/src/core/window.c b/src/core/window.c
+index 0197770..26a9a47 100644
+--- a/src/core/window.c
++++ b/src/core/window.c
+@@ -115,6 +115,7 @@
+  * we can keep a guint64 that represents one or the other
+  */
+ static guint64 next_window_stamp = G_GUINT64_CONSTANT (0x100000000);
++static unsigned int n_screencast_excluded_windows;
+ 
+ static void     invalidate_work_areas     (MetaWindow     *window);
+ static void     set_wm_state              (MetaWindow     *window);
+@@ -178,6 +179,7 @@ typedef struct _MetaWindowPrivate
+   guint suspend_timoeut_id;
+ 
+   GPtrArray *transient_children;
++  gboolean exclude_from_screencast;
+ 
+   struct {
+     gboolean is_queued;
+@@ -213,6 +215,7 @@ enum
+   PROP_APPEARS_FOCUSED,
+   PROP_RESIZEABLE,
+   PROP_ABOVE,
++  PROP_EXCLUDE_FROM_SCREENCAST,
+   PROP_WM_CLASS,
+   PROP_GTK_APPLICATION_ID,
+   PROP_GTK_UNIQUE_BUS_NAME,
+@@ -380,6 +383,9 @@ meta_window_finalize (GObject *object)
+   MetaWindow *window = META_WINDOW (object);
+   MetaWindowPrivate *priv = meta_window_get_instance_private (window);
+ 
++  if (priv->exclude_from_screencast)
++    n_screencast_excluded_windows--;
++
+   g_clear_object (&window->transient_for);
+   g_clear_object (&window->cgroup_path);
+   g_clear_pointer (&window->preferred_logical_monitor,
+@@ -478,6 +484,9 @@ meta_window_get_property (GObject         *object,
+     case PROP_RESIZEABLE:
+       g_value_set_boolean (value, window->has_resize_func);
+       break;
++    case PROP_EXCLUDE_FROM_SCREENCAST:
++      g_value_set_boolean (value, priv->exclude_from_screencast);
++      break;
+     case PROP_ABOVE:
+       g_value_set_boolean (value, window->wm_state_above);
+       break;
+@@ -548,6 +557,9 @@ meta_window_set_property (GObject         *object,
+     case PROP_DISPLAY:
+       window->display = g_value_get_object (value);
+       break;
++    case PROP_EXCLUDE_FROM_SCREENCAST:
++      meta_window_set_exclude_from_screencast (window, g_value_get_boolean (value));
++      break;
+     case PROP_EFFECT:
+       window->pending_compositor_effect = g_value_get_int (value);
+       break;
+@@ -635,6 +647,15 @@ meta_window_class_init (MetaWindowClass *klass)
+     g_param_spec_boolean ("resizeable", NULL, NULL,
+                           FALSE,
+                           G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
++  /**
++   * MetaWindow:exclude-from-screencast:
++   *
++   * Whether to omit this window and its transients from filtered screencasts.
++   */
++  obj_props[PROP_EXCLUDE_FROM_SCREENCAST] =
++    g_param_spec_boolean ("exclude-from-screencast", NULL, NULL, FALSE,
++                          G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS |
++                          G_PARAM_EXPLICIT_NOTIFY);
+   obj_props[PROP_ABOVE] =
+     g_param_spec_boolean ("above", NULL, NULL,
+                           FALSE,
+@@ -7604,6 +7625,77 @@ meta_window_has_transient_type (MetaWindow *window)
+           window->type == META_WINDOW_UTILITY);
+ }
+ 
++/**
++ * meta_window_get_exclude_from_screencast:
++ * @window: a [class@Meta.Window]
++ *
++ * Returns: the window's explicitly set exclusion, before transient inheritance
++ */
++gboolean
++meta_window_get_exclude_from_screencast (MetaWindow *window)
++{
++  MetaWindowPrivate *priv;
++
++  g_return_val_if_fail (META_IS_WINDOW (window), FALSE);
++
++  priv = meta_window_get_instance_private (window);
++  return priv->exclude_from_screencast;
++}
++
++/**
++ * meta_window_set_exclude_from_screencast:
++ * @window: a [class@Meta.Window]
++ * @exclude: whether to omit the window and its transients from filtered captures
++ */
++void
++meta_window_set_exclude_from_screencast (MetaWindow *window,
++                                        gboolean    exclude)
++{
++  MetaWindowPrivate *priv;
++  MetaContext *context;
++  MetaBackend *backend;
++  ClutterActor *stage;
++
++  g_return_if_fail (META_IS_WINDOW (window));
++
++  priv = meta_window_get_instance_private (window);
++  exclude = !!exclude;
++  if (priv->exclude_from_screencast == exclude)
++    return;
++
++  priv->exclude_from_screencast = exclude;
++  if (exclude)
++    n_screencast_excluded_windows++;
++  else
++    n_screencast_excluded_windows--;
++
++  context = meta_display_get_context (window->display);
++  backend = meta_context_get_backend (context);
++  stage = meta_backend_get_stage (backend);
++  if (stage)
++    clutter_actor_queue_redraw (stage);
++
++  g_object_notify_by_pspec (G_OBJECT (window), obj_props[PROP_EXCLUDE_FROM_SCREENCAST]);
++}
++
++gboolean
++meta_window_has_screencast_exclusions (void)
++{
++  return n_screencast_excluded_windows > 0;
++}
++
++gboolean
++meta_window_is_excluded_from_screencast (MetaWindow *window)
++{
++  for (; window; window = meta_window_get_transient_for (window))
++    {
++      if (meta_window_get_exclude_from_screencast (window))
++        return TRUE;
++    }
++
++  return FALSE;
++}
++
+ void
+ meta_window_set_transient_for (MetaWindow *window,
+                                MetaWindow *parent)
+diff --git a/src/meta/display.h b/src/meta/display.h
+index 2308311..b517ecf 100644
+--- a/src/meta/display.h
++++ b/src/meta/display.h
+@@ -56,6 +56,33 @@ typedef enum
+   META_TAB_SHOW_INSTANTLY  /* Alt-Esc mode */
+ } MetaTabShowType;
+ 
++/**
++ * MetaScreencastCursorMode:
++ * @META_SCREENCAST_CURSOR_MODE_NORMAL: normal cursor behavior
++ * @META_SCREENCAST_CURSOR_MODE_FREEZE: hold the last visible position
++ * @META_SCREENCAST_CURSOR_MODE_HIDE: hide over excluded content
++ */
++typedef enum
++{
++  META_SCREENCAST_CURSOR_MODE_NORMAL,
++  META_SCREENCAST_CURSOR_MODE_FREEZE,
++  META_SCREENCAST_CURSOR_MODE_HIDE,
++} MetaScreencastCursorMode;
++
++META_EXPORT
++MetaScreencastCursorMode meta_display_get_screencast_cursor_mode (MetaDisplay *display);
++
++META_EXPORT
++void meta_display_set_screencast_cursor_mode (MetaDisplay              *display,
++                                              MetaScreencastCursorMode  mode);
++
++META_EXPORT
++gboolean meta_display_get_force_freeze_screencast_cursor (MetaDisplay *display);
++
++META_EXPORT
++void meta_display_set_force_freeze_screencast_cursor (MetaDisplay *display,
++                                                     gboolean     force);
++
+ typedef enum
+ {
+   META_PAD_FEATURE_RING,
+diff --git a/src/meta/window.h b/src/meta/window.h
+index 761896b..f5e308f 100644
+--- a/src/meta/window.h
++++ b/src/meta/window.h
+@@ -314,6 +314,13 @@ void        meta_window_raise_and_make_recent_on_workspace (MetaWindow    *windo
+ META_EXPORT
+ const char *meta_window_get_title (MetaWindow *window);
+ 
++META_EXPORT
++gboolean meta_window_get_exclude_from_screencast (MetaWindow *window);
++
++META_EXPORT
++void meta_window_set_exclude_from_screencast (MetaWindow *window,
++                                              gboolean    exclude);
++
+ META_EXPORT
+ MetaWindow *meta_window_get_transient_for (MetaWindow *window);
+ 

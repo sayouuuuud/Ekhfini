@@ -1,0 +1,275 @@
+"""Application language preference, independent of the compositor."""
+from pathlib import Path
+import os
+import tempfile
+
+from gi.repository import GLib
+
+PATH = Path(GLib.get_user_config_dir()) / "stealth-hud" / "ui-language"
+
+
+def read_language():
+    try:
+        return "ar" if PATH.read_text(encoding="utf-8").strip() == "ar" else "en"
+    except (OSError, UnicodeError):
+        return "en"
+
+
+LANGUAGE = read_language()
+
+
+def save_language(language):
+    if language not in ("ar", "en"):
+        raise ValueError("Unknown language")
+    PATH.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", dir=PATH.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            stream.write(language + "\n")
+            stream.flush()
+            os.replace(temporary, PATH)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def tr(message):
+    return ARABIC.get(message, message) if LANGUAGE == "ar" else message
+
+
+ARABIC = dict(line.split("|", 1) for line in """
+Windows|النوافذ
+Teleprompter|شريط التلقين
+Profiles & Rules|ملفات التعريف والقواعد
+Stealth & Capture|الإخفاء والالتقاط
+Appearance & Language|المظهر واللغة
+App Language|لغة التطبيق
+Close and reopen Stealth HUD to apply the language.|أغلق Stealth HUD وافتحه لتطبيق اللغة.
+Could not save the language preference.|تعذّر حفظ تفضيل اللغة.
+Active Profile|ملف التعريف النشط
+About Stealth HUD|عن Stealth HUD
+Main Menu|القائمة الرئيسية
+Reload Config|إعادة تحميل الإعدادات
+Panic: Interview Mode|الطوارئ: وضع المقابلة
+Live Share Preview|معاينة المشاركة المباشرة
+Open Live Share Preview|فتح معاينة المشاركة المباشرة
+Sharing Active|المشاركة نشطة
+Idle|خامل
+Disconnected|غير متصل
+Configuration could not be loaded. Check config.json.|تعذّر تحميل الإعدادات. تحقق من config.json.
+The Stealth HUD extension is disconnected.|إضافة Stealth HUD غير متصلة.
+This session is using stock Mutter. Stealth controls are unavailable.|الجلسة تستخدم Mutter الرسمي. عناصر الإخفاء غير متاحة.
+Open Config Folder|فتح مجلد الإعدادات
+Open Extensions|فتح الإضافات
+Open Folder|فتح المجلد
+Retry|إعادة المحاولة
+Copied to clipboard|تم النسخ إلى الحافظة
+Screenshot captured|تم التقاط صورة للشاشة
+No screenshot was captured.|لم تُلتقط صورة للشاشة.
+The extension could not capture the screen.|تعذّر على الإضافة التقاط الشاشة.
+The extension could not apply this action.|تعذّر على الإضافة تنفيذ هذا الإجراء.
+The folder could not be opened.|تعذّر فتح المجلد.
+The config folder is not available.|مجلد الإعدادات غير متاح.
+Could not save the configuration file.|تعذّر حفظ ملف الإعدادات.
+That window’s exclusion could not be changed.|تعذّر تغيير استبعاد هذه النافذة.
+Enable stealth-hud@local in GNOME Extensions.|فعّل stealth-hud@local من تطبيق إضافات GNOME.
+Panic Mode requires the Phase 4 extension update. The Shell shortcut is also available.|وضع الطوارئ يحتاج تحديث إضافة المرحلة الرابعة. يمكنك أيضًا استخدام اختصار GNOME Shell.
+Switch to the target window now. Capture starts in 3 seconds.|انتقل إلى النافذة المطلوبة الآن. يبدأ الالتقاط بعد ٣ ثوانٍ.
+Reload Saved Configuration?|إعادة تحميل الإعدادات المحفوظة؟
+Unsaved note edits will be discarded.|ستُفقد تعديلات الملاحظات غير المحفوظة.
+Reload|إعادة التحميل
+Cancel|إلغاء
+Controls for the Stealth HUD GNOME extension.|عناصر التحكم في إضافة Stealth HUD لسطح مكتب GNOME.
+Session Controls|عناصر تحكم الجلسة
+Quick Actions|إجراءات سريعة
+Share Preview|معاينة المشاركة
+Open Windows|النوافذ المفتوحة
+Search by title or app ID|ابحث بعنوان النافذة أو معرّف التطبيق
+No Windows to Show|لا توجد نوافذ للعرض
+Open a window or change the search filter.|افتح نافذة أو غيّر عبارة البحث.
+Untitled Window|نافذة بلا عنوان
+Unknown Application|تطبيق غير معروف
+Focused|نشطة
+Locked (Self)|مقفلة (التطبيق نفسه)
+Rule: {name}|القاعدة: {name}
+Live Controls|عناصر التحكم المباشر
+Show Camera Teleprompter|إظهار شريط التلقين عند الكاميرا
+Viewport Budget|سعة مساحة العرض
+Waiting for viewport data|في انتظار بيانات مساحة العرض
+Viewport capacity is unavailable|سعة مساحة العرض غير متاحة
+Notes and Stream Navigation|التنقّل في الملاحظات والبث
+Previous Card|البطاقة السابقة
+Next Card|البطاقة التالية
+Return to Notes|الرجوع للملاحظات
+Stream|بث
+Notes|ملاحظات
+{lines} lines × {chars} chars (~{total} chars) · {mode} mode|{lines} سطر × {chars} حرف (حوالي {total} حرف) · وضع {mode}
+{width} × {height} px|{width} × {height} بكسل
+Layout & Appearance|التخطيط والمظهر
+Alignment|المحاذاة
+Center (Under Camera)|في المنتصف (تحت الكاميرا)
+Full Width|العرض الكامل
+Left|يسار
+Right|يمين
+Use Percentage Width|العرض بالنسبة المئوية
+Width (px)|العرض (بكسل)
+Width (%)|العرض (٪)
+Height (px)|الارتفاع (بكسل)
+Font Size (px)|حجم الخط (بكسل)
+Line Height|ارتفاع السطر
+Background Opacity|عتامة الخلفية
+Text Padding|هوامش النص الداخلية
+Top|أعلى
+Bottom|أسفل
+Click-Through Mode|السماح بالنقر عبر الشريط
+Save Pending Layout Changes|حفظ تغييرات التخطيط
+Save Layout|حفظ التخطيط
+Notes Folder|مجلد الملاحظات
+Local Notes Folder|مجلد الملاحظات المحلي
+Choose…|اختيار…
+Use Default|استخدام الافتراضي
+Note Cards|بطاقات الملاحظات
+Use hyphens or asterisks for bullets. Save to apply card edits.|استخدم الشرطات أو النجوم للتعداد. احفظ لتطبيق تعديلات البطاقات.
+Selected Card|البطاقة المختارة
+Card Title|عنوان البطاقة
+Manage Cards|إدارة البطاقات
+Add|إضافة
+Delete|حذف
+Move Up|نقل لأعلى
+Move Down|نقل لأسفل
+Apply Cards|تطبيق البطاقات
+Save Cards|حفظ البطاقات
+Select on HUD|عرض في شريط التلقين
+New Card|بطاقة جديدة
+Untitled Card|بطاقة بلا عنوان
+Unsupported Card|بطاقة غير مدعومة
+The notes file changed outside this window. Reload Config before editing again.|اتغيّر ملف الملاحظات خارج النافذة. أعد تحميل الإعدادات قبل التعديل.
+A card can contain up to 512 title characters and 32,768 body characters.|عنوان البطاقة حتى ٥١٢ حرفًا، ونصها حتى ٣٢٬٧٦٨ حرفًا.
+Manage Profiles|إدارة ملفات التعريف
+Profile to Edit|ملف التعريف المراد تعديله
+Profiles|ملفات التعريف
+New Profile|ملف تعريف جديد
+Delete Custom Profile|حذف ملف تعريف مخصص
+Delete Custom Profile?|حذف ملف التعريف المخصص؟
+Off Mode|وضع الإيقاف
+User auto-rules are disabled. Stealth HUD itself remains protected.|القواعد التلقائية معطّلة. يظل تطبيق Stealth HUD نفسه محميًا.
+Auto-Exclusion Rules|قواعد الاستبعاد التلقائي
+Add Rule|إضافة قاعدة
+App ID|معرّف التطبيق
+Title Substring|جزء من العنوان
+Title Regex|تعبير نمطي للعنوان
+Case Insensitive|تجاهل حالة الأحرف
+Locked|مقفلة
+Edit|تعديل
+No Rules|لا توجد قواعد
+Add a rule to match windows automatically.|أضف قاعدة لمطابقة النوافذ تلقائيًا.
+Give the profile a unique name.|اختر اسمًا فريدًا لملف التعريف.
+Profile name|اسم ملف التعريف
+Create|إنشاء
+A profile with this name already exists.|فيه ملف تعريف بالاسم ده بالفعل.
+That profile has already been removed.|ملف التعريف اتحذف بالفعل.
+That profile no longer exists.|ملف التعريف ده لم يعد موجودًا.
+That rule changed outside this window. Reload Config to continue.|القاعدة اتغيّرت خارج النافذة. أعد تحميل الإعدادات للمتابعة.
+That rule no longer exists.|القاعدة دي لم تعد موجودة.
+Delete Rule?|حذف القاعدة؟
+Edit Rule|تعديل القاعدة
+Save Rule|حفظ القاعدة
+Match a Window|مطابقة نافذة
+Rule Type|نوع القاعدة
+Pattern|النمط
+Pattern Validation|التحقق من النمط
+Pick from Open Windows…|اختيار من النوافذ المفتوحة…
+Choose a window|اختر نافذة
+Open windows are unavailable.|النوافذ المفتوحة غير متاحة.
+Untitled|بلا عنوان
+Unknown|غير معروف
+Stealth Behavior|سلوك الإخفاء
+Cursor Stealth Mode|وضع إخفاء المؤشر
+Freeze (Recommended)|تجميد (موصى به)
+Hide|إخفاء
+Normal|عادي
+Auto-Arm on Screen Share|تفعيل تلقائي عند مشاركة الشاشة
+Notification Shield|حجب الإشعارات
+Hide Excluded Windows from Overview & Alt+Tab|إخفاء النوافذ المستبعدة من النظرة العامة وAlt+Tab
+Show Top Bar Indicator|إظهار مؤشر الشريط العلوي
+Cloak Top Bar Indicator from Screen Share|إخفاء مؤشر الشريط العلوي عن مشاركة الشاشة
+Local Security Border|الإطار المحلي
+Enable Local-Only Border|تفعيل إطار يظهر محليًا فقط
+Border Color|لون الإطار
+Border Width (px)|عرض الإطار (بكسل)
+Silent Screenshot|لقطة شاشة صامتة
+Exclude Stealth Elements by Default|استبعاد العناصر المخفية افتراضيًا
+Save Screenshots to Disk|حفظ لقطات الشاشة على القرص
+Copy Screenshots to Clipboard|نسخ لقطات الشاشة إلى الحافظة
+Save Directory|مجلد الحفظ
+Capture Full Screen|التقاط الشاشة بالكامل
+Capture Region|التقاط منطقة
+Capture Active Window|التقاط النافذة النشطة
+Capture|التقاط
+Test Screen Share|اختبار مشاركة الشاشة
+Inspect the video sent through the system screen sharing portal.|عاين الفيديو اللي بتبعته بوابة مشاركة الشاشة.
+Keyboard Shortcuts|اختصارات لوحة المفاتيح
+Recording Audio|صوت التسجيل
+Records digital system audio in any profile. Start a new recording after turning it on.|يسجّل صوت النظام رقميًا في أي بروفايل. ابدأ تسجيل جديد بعد التشغيل.
+Audio to Record|الصوت اللي هيتسجّل
+System Audio|صوت الجهاز
+System Audio + Microphone|صوت الجهاز + المايك
+Recording Input|مدخل التسجيل
+Turn On|تشغيل
+Turn Off|إيقاف
+System Input|مدخل الصوت الافتراضي
+Use Recording Input as Default|استخدم مدخل التسجيل كافتراضي
+Restore Microphone|ارجع للمايك
+For apps without a microphone chooser. Start a new recording after changing this.|للتطبيقات اللي مفيهاش اختيار مايك. ابدأ تسجيل جديد بعد التغيير.
+Checking audio…|جاري فحص الصوت…
+Recording mix unavailable|مزيج التسجيل غير متاح
+{name} is the default input|{name} هو المدخل الافتراضي
+{name} is available|{name} متاح للتسجيل
+Pin Above|ثبّت فوق النوافذ
+Unpin|فك التثبيت
+That window could not be pinned.|تعذّر تثبيت النافذة.
+Recording mix needs to be turned off and on again|مزيج التسجيل محتاج إيقاف وتشغيل تاني
+Recording mix is off|مزيج التسجيل متوقف
+pactl is missing. Install pulseaudio-utils.|أداة pactl مش موجودة. ثبّت حزمة pulseaudio-utils.
+Select a microphone in Sound Settings before enabling the mix.|اختار مايك من إعدادات الصوت قبل تشغيل المزيج.
+Select a playback device in Sound Settings before enabling the mix.|اختار جهاز تشغيل من إعدادات الصوت قبل تشغيل المزيج.
+The audio server did not respond.|خدمة الصوت ما ردتش.
+Show Floating Quick Controls|إظهار زر الاختصارات العائم
+Toggle Shared Pointer Freeze|تبديل تثبيت المؤشر في مشاركة الشاشة
+Toggle Focused Window|تبديل إخفاء النافذة النشطة
+Toggle Teleprompter|إظهار أو إخفاء شريط التلقين
+Shrink Teleprompter|تصغير شريط التلقين
+Expand Teleprompter|تكبير شريط التلقين
+Previous Teleprompter Page|صفحة التلقين السابقة
+Next Teleprompter Page|صفحة التلقين التالية
+Enable the Stealth HUD extension with its compiled GSettings schema to edit shortcuts.|فعّل إضافة Stealth HUD مع مخطط GSettings لتعديل الاختصارات.
+Reset to Defaults|استعادة الافتراضي
+Rebind…|تغيير الاختصار…
+Disabled|معطّل
+Set Shortcut|تعيين اختصار
+Press a key combination. Escape cancels and Backspace clears it.|اضغط مفاتيح الاختصار. زر Escape يلغي وBackspace يمسح.
+Already assigned to {name}. Choose another shortcut.|الاختصار مستخدم بالفعل في {name}. اختر اختصارًا آخر.
+Choose a Folder|اختر مجلدًا
+Share a Screen to Preview|شارك شاشة لمعاينتها
+Choose a screen in the system sharing dialog.|اختر شاشة من نافذة مشاركة النظام.
+Live Preview Unavailable|المعاينة المباشرة غير متاحة
+GStreamer or its system GI bindings are missing.|GStreamer أو روابط GI الخاصة به غير متاحة.
+Install the Fedora PipeWire and GStreamer playback plugins to use this preview.|المعاينة تحتاج إضافات PipeWire وGStreamer في Fedora.
+The desktop ScreenCast portal is unavailable.|بوابة مشاركة الشاشة غير متاحة.
+Screen sharing was cancelled or denied.|تم إلغاء مشاركة الشاشة أو رفضها.
+The desktop ScreenCast portal could not start the preview.|تعذّر على بوابة مشاركة الشاشة بدء المعاينة.
+The portal did not return a screen share session.|بوابة المشاركة لم تُرجع جلسة مشاركة.
+The system ended this screen share.|النظام أنهى مشاركة الشاشة.
+The portal did not provide a video stream.|بوابة المشاركة لم توفّر بث فيديو.
+The PipeWire stream could not be opened.|تعذّر فتح بث PipeWire.
+The selected screen could not be played.|تعذّر عرض الشاشة المختارة.
+The selected stream ended.|انتهى البث المختار.
+The PipeWire video pipeline could not start.|تعذّر تشغيل مسار فيديو PipeWire.
+Waiting for frames from the selected screen.|في انتظار إطارات الشاشة المختارة.
+The screen stream returned an unsupported video layout.|بث الشاشة رجّع تنسيق فيديو غير مدعوم.
+The configuration file is not valid UTF-8 JSON.|ملف الإعدادات مش JSON صالح بترميز UTF-8.
+The active profile does not exist.|ملف التعريف النشط غير موجود.
+Invalid title regular expression.|التعبير النمطي للعنوان غير صالح.
+Invalid teleprompter padding.|هوامش شريط التلقين غير صالحة.
+A locked rule cannot be changed or removed.|لا يمكن تغيير قاعدة مقفلة أو حذفها.
+Built-in profiles cannot be removed.|لا يمكن حذف ملفات التعريف المدمجة.
+""".strip().splitlines())

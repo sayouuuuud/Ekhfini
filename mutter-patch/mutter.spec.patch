@@ -1,0 +1,20 @@
+--- a/mutter.spec
++++ b/mutter.spec
+@@ -29,7 +29,7 @@
+ 
+ Name:          mutter
+ Version:       50.6
+-Release:       %autorelease
++Release:       2.stealth2%{?dist}
+ Summary:       Window and compositing manager based on Clutter
+ 
+ # Automatically converted from old format: GPLv2+ - review is highly recommended.
+@@ -37,6 +37,8 @@
+ URL:           http://www.gnome.org
+ Source0:       http://download.gnome.org/sources/%{name}/%{major_version}/%{name}-%{tarball_version}.tar.xz
+ Patch:         0001-wayland-touch-Do-not-crash-on-empty-focus-surface.patch
++Patch:         0002-stealth-hud-screencast-exclusion.patch
++Patch:         0003-freeze-cursor-sprite.patch
+ 
+ 
+ BuildRequires: cvt

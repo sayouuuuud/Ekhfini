@@ -1,0 +1,563 @@
+--- a/src/backends/meta-screen-cast-area-stream-src.c
++++ b/src/backends/meta-screen-cast-area-stream-src.c
+@@ -628,7 +628,11 @@
+   area_src->last_cursor_matadata.x = x;
+   area_src->last_cursor_matadata.y = y;
+ 
+-  if (area_src->cursor_bitmap_invalid)
++  if (meta_screen_cast_stream_src_set_frozen_cursor_metadata (src, spa_meta_cursor, x, y))
++    return;
++
++  if (area_src->cursor_bitmap_invalid ||
++      meta_screen_cast_stream_src_cursor_bitmap_should_refresh (src))
+     {
+       if (cursor)
+         {
+--- a/src/backends/meta-screen-cast-monitor-stream-src.c
++++ b/src/backends/meta-screen-cast-monitor-stream-src.c
+@@ -986,7 +986,11 @@
+   monitor_src->last_cursor_matadata.x = x;
+   monitor_src->last_cursor_matadata.y = y;
+ 
+-  if (monitor_src->cursor_bitmap_invalid)
++  if (meta_screen_cast_stream_src_set_frozen_cursor_metadata (src, spa_meta_cursor, x, y))
++    return;
++
++  if (monitor_src->cursor_bitmap_invalid ||
++      meta_screen_cast_stream_src_cursor_bitmap_should_refresh (src))
+     {
+       if (cursor)
+         {
+--- a/src/backends/meta-screen-cast-stream-src.c
++++ b/src/backends/meta-screen-cast-stream-src.c
+@@ -25,6 +25,7 @@
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <glib/gstdio.h>
++#include <math.h>
+ #include <pipewire/pipewire.h>
+ #include <spa/debug/pod.h>
+ #include <spa/param/props.h>
+@@ -76,6 +77,9 @@
+ 
+ #define PARAMS_BUFFER_SIZE 1024
+ 
++#define CURSOR_REJOIN_MAX_SPEED 900.0f
++#define CURSOR_REJOIN_MAX_STEP_US 50000
++
+ enum
+ {
+   PROP_0,
+@@ -158,6 +162,15 @@
+ 
+   graphene_point_t last_allowed_cursor;
+   gboolean has_last_allowed_cursor;
++  gboolean cursor_frozen;
++  gboolean cursor_was_frozen;
++  gboolean cursor_on_public_content;
++  graphene_point_t frozen_cursor_position;
++  int64_t cursor_rejoin_sample_us;
++  GBytes *last_cursor_bitmap;
++  struct spa_point last_cursor_hotspot;
++  CoglPipeline *last_cursor_pipeline;
++  graphene_rect_t last_cursor_rect;
+ 
+   GHashTable *modifiers;
+ 
+@@ -720,16 +733,87 @@
+     }
+ }
+ 
++gboolean
++meta_screen_cast_stream_src_cursor_bitmap_should_refresh (MetaScreenCastStreamSrc *src)
++{
++  MetaScreenCastStreamSrcPrivate *priv =
++    meta_screen_cast_stream_src_get_instance_private (src);
++
++  return priv->cursor_was_frozen && !priv->cursor_frozen;
++}
++
++gboolean
++meta_screen_cast_stream_src_set_frozen_cursor_metadata (MetaScreenCastStreamSrc *src,
++                                                       struct spa_meta_cursor  *cursor,
++                                                       int                      x,
++                                                       int                      y)
++{
++  MetaScreenCastStreamSrcPrivate *priv =
++    meta_screen_cast_stream_src_get_instance_private (src);
++
++  if (!priv->cursor_frozen)
++    return FALSE;
++
++  meta_screen_cast_stream_src_set_cursor_position_metadata (src, cursor, x, y);
++  return TRUE;
++}
++
+ static void
+ add_cursor_metadata (MetaScreenCastStreamSrc *src,
+                      struct spa_buffer       *spa_buffer)
+ {
+-  struct spa_meta_cursor *spa_meta_cursor;
++  MetaScreenCastStreamSrcPrivate *priv =
++    meta_screen_cast_stream_src_get_instance_private (src);
++  struct spa_meta *meta = spa_buffer_find_meta (spa_buffer, SPA_META_Cursor);
++  struct spa_meta_cursor *cursor;
++  struct spa_meta_bitmap *bitmap;
++  gsize bytes;
+ 
+-  spa_meta_cursor = spa_buffer_find_meta_data (spa_buffer, SPA_META_Cursor,
+-                                               sizeof (*spa_meta_cursor));
+-  if (spa_meta_cursor)
+-    meta_screen_cast_stream_src_set_cursor_metadata (src, spa_meta_cursor);
++  if (!meta || meta->size < sizeof (*cursor))
++    return;
++  cursor = meta->data;
++  meta_screen_cast_stream_src_set_cursor_metadata (src, cursor);
++  if (!META_SCREEN_CAST_STREAM_SRC_GET_CLASS (src)->filters_stage_content)
++    return;
++
++  priv->cursor_was_frozen = priv->cursor_frozen;
++  if (!spa_meta_cursor_is_valid (cursor))
++    return;
++
++  if (priv->cursor_frozen)
++    {
++      const void *cached = priv->last_cursor_bitmap ?
++        g_bytes_get_data (priv->last_cursor_bitmap, &bytes) : NULL;
++
++      if (!cached || bytes > meta->size - sizeof (*cursor))
++        {
++          meta_screen_cast_stream_src_unset_cursor_metadata (src, cursor);
++          return;
++        }
++
++      cursor->bitmap_offset = sizeof (*cursor);
++      cursor->hotspot = priv->last_cursor_hotspot;
++      memcpy (SPA_MEMBER (cursor, cursor->bitmap_offset, void), cached, bytes);
++      return;
++    }
++
++  if (!priv->cursor_on_public_content ||
++      cursor->bitmap_offset != sizeof (*cursor) ||
++      meta->size < sizeof (*cursor) + sizeof (*bitmap))
++    return;
++
++  bitmap = SPA_MEMBER (cursor, cursor->bitmap_offset, struct spa_meta_bitmap);
++  if (bitmap->offset != sizeof (*bitmap) || bitmap->stride <= 0 ||
++      bitmap->size.height > (meta->size - sizeof (*cursor) - sizeof (*bitmap)) / bitmap->stride)
++    {
++      g_clear_pointer (&priv->last_cursor_bitmap, g_bytes_unref);
++      return;
++    }
++
++  bytes = sizeof (*bitmap) + (gsize) bitmap->stride * bitmap->size.height;
++  g_clear_pointer (&priv->last_cursor_bitmap, g_bytes_unref);
++  priv->last_cursor_bitmap = g_bytes_new (bitmap, bytes);
++  priv->last_cursor_hotspot = cursor->hotspot;
+ }
+ 
+ static MetaScreenCastRecordResult
+@@ -1132,6 +1216,36 @@
+   return meta_screen_cast_get_backend (screen_cast);
+ }
+ 
++static gboolean
++advance_rejoining_cursor (MetaScreenCastStreamSrc *src,
++                          graphene_point_t        *target)
++{
++  MetaScreenCastStreamSrcPrivate *priv =
++    meta_screen_cast_stream_src_get_instance_private (src);
++  gboolean embedded = meta_screen_cast_stream_get_cursor_mode (priv->stream) ==
++                       META_SCREEN_CAST_CURSOR_MODE_EMBEDDED;
++  graphene_point_t *position = &priv->frozen_cursor_position;
++  int64_t now = g_get_monotonic_time ();
++  int64_t elapsed_us = priv->cursor_rejoin_sample_us ?
++    MIN (now - priv->cursor_rejoin_sample_us, CURSOR_REJOIN_MAX_STEP_US) : 0;
++  float distance = hypotf (target->x - position->x, target->y - position->y);
++  float speed = CLAMP (distance * 6.0f, 160.0f, CURSOR_REJOIN_MAX_SPEED);
++  float step = speed * elapsed_us / G_USEC_PER_SEC;
++
++  if (distance <= MAX (1.0f, step))
++    return FALSE;
++
++  // Keep the first frame at the frozen position. Limit every following step,
++  // including when the receiver misses a frame or the pointer keeps moving.
++  priv->cursor_rejoin_sample_us = now;
++  graphene_point_interpolate (position, target, step / distance, position);
++  *target = *position;
++  meta_screen_cast_stream_src_queue_follow_up (
++    src, embedded ? META_SCREEN_CAST_RECORD_FLAG_NONE :
++                    META_SCREEN_CAST_RECORD_FLAG_CURSOR_ONLY);
++  return TRUE;
++}
++
+ gboolean
+ meta_screen_cast_stream_src_get_visible_cursor (MetaScreenCastStreamSrc *src,
+                                                  gboolean                 in_stream,
+@@ -1145,35 +1259,61 @@
+   MetaStage *stage = META_STAGE (meta_backend_get_stage (backend));
+   MetaScreencastCursorMode mode = meta_display_get_screencast_cursor_mode (display);
+   gboolean force = meta_display_get_force_freeze_screencast_cursor (display);
++  gboolean had_frozen_cursor = priv->cursor_frozen;
+   gboolean excluded;
+ 
+-  if (!meta_cursor_tracker_get_pointer_visible (tracker))
+-    return FALSE;
+-
+   meta_cursor_tracker_get_pointer (tracker, position, NULL);
+-  if (force)
+-    {
+-      graphene_rect_t bounds = mtk_rectangle_to_graphene_rect (&priv->layout);
+-
+-      if (meta_display_get_screencast_cursor_anchor (display, position))
+-        return graphene_rect_contains_point (&bounds, position);
+-    }
+-
+   excluded = meta_stage_is_screencast_point_excluded (stage, position);
++  priv->cursor_frozen = FALSE;
++  priv->cursor_on_public_content = FALSE;
+   if (force || (excluded && mode == META_SCREENCAST_CURSOR_MODE_FREEZE))
+     {
++      priv->cursor_rejoin_sample_us = 0;
+       if (!priv->has_last_allowed_cursor)
+         return FALSE;
+ 
+-      *position = priv->last_allowed_cursor;
++      priv->cursor_frozen = TRUE;
++      if (!had_frozen_cursor)
++        priv->frozen_cursor_position = priv->last_allowed_cursor;
++      *position = priv->frozen_cursor_position;
++      return TRUE;
++    }
++
++  if (!meta_cursor_tracker_get_pointer_visible (tracker))
++    {
++      priv->cursor_rejoin_sample_us = 0;
++      if (!excluded)
++        {
++          priv->has_last_allowed_cursor = FALSE;
++          g_clear_pointer (&priv->last_cursor_bitmap, g_bytes_unref);
++          g_clear_object (&priv->last_cursor_pipeline);
++        }
++      return FALSE;
++    }
++
++  if (!excluded && in_stream && had_frozen_cursor &&
++      advance_rejoining_cursor (src, position))
++    {
++      priv->cursor_frozen = TRUE;
+       return TRUE;
+     }
++  priv->cursor_rejoin_sample_us = 0;
+ 
+   if (!excluded)
+     {
+       priv->has_last_allowed_cursor = in_stream;
++      priv->cursor_on_public_content = in_stream;
+       if (in_stream)
+-        priv->last_allowed_cursor = *position;
++        {
++          priv->last_allowed_cursor = *position;
++          if (meta_screen_cast_stream_get_cursor_mode (priv->stream) ==
++              META_SCREEN_CAST_CURSOR_MODE_EMBEDDED)
++            {
++              g_clear_object (&priv->last_cursor_pipeline);
++              priv->last_cursor_pipeline =
++                meta_stage_copy_cursor_overlay (stage, &priv->last_cursor_rect);
++            }
++        }
+     }
+ 
+   return in_stream && (!excluded || mode == META_SCREENCAST_CURSOR_MODE_NORMAL);
+@@ -1182,6 +1322,8 @@
+ gboolean
+ meta_screen_cast_stream_src_needs_filtered_paint (MetaScreenCastStreamSrc *src)
+ {
++  MetaScreenCastStreamSrcPrivate *priv =
++    meta_screen_cast_stream_src_get_instance_private (src);
+   MetaScreenCastStream *stream = meta_screen_cast_stream_src_get_stream (src);
+   MetaBackend *backend;
+   MetaDisplay *display;
+@@ -1198,15 +1340,14 @@
+ 
+   backend = get_stream_backend (src);
+   display = meta_context_get_display (meta_backend_get_context (backend));
+-  if (meta_display_get_force_freeze_screencast_cursor (display))
++  if (priv->cursor_frozen ||
++      meta_display_get_force_freeze_screencast_cursor (display))
+     return TRUE;
+ 
+   /* Preserve the native blit path while keeping the freeze position current. */
+   if (meta_display_get_screencast_cursor_mode (display) ==
+       META_SCREENCAST_CURSOR_MODE_FREEZE)
+     {
+-      MetaScreenCastStreamSrcPrivate *priv =
+-        meta_screen_cast_stream_src_get_instance_private (src);
+       tracker = meta_backend_get_cursor_tracker (backend);
+       meta_cursor_tracker_get_pointer (tracker, &point, NULL);
+       stream_rect = mtk_rectangle_to_graphene_rect (&priv->layout);
+@@ -1220,8 +1361,10 @@
+ static ClutterPaintFlag
+ get_capture_paint_flags (MetaScreenCastStreamSrc *src,
+                          const MtkRectangle      *rect,
+-                         graphene_point_t        *cursor_offset)
++                         graphene_rect_t         *frozen_cursor_rect)
+ {
++  MetaScreenCastStreamSrcPrivate *priv =
++    meta_screen_cast_stream_src_get_instance_private (src);
+   MetaScreenCastStream *stream = meta_screen_cast_stream_src_get_stream (src);
+   ClutterPaintFlag flags = CLUTTER_PAINT_FLAG_CLEAR;
+   MetaBackend *backend;
+@@ -1230,6 +1373,8 @@
+   graphene_rect_t stream_rect;
+   graphene_point_t current, painted;
+   gboolean should_filter;
++  gboolean was_frozen = priv->cursor_frozen;
++  gboolean cursor_visible;
+ 
+   should_filter = meta_stage_has_screencast_exclusions ();
+   if (should_filter)
+@@ -1241,7 +1386,8 @@
+ 
+   backend = get_stream_backend (src);
+   display = meta_context_get_display (meta_backend_get_context (backend));
+-  if (!meta_display_get_force_freeze_screencast_cursor (display) &&
++  if (!was_frozen &&
++      !meta_display_get_force_freeze_screencast_cursor (display) &&
+       meta_display_get_screencast_cursor_mode (display) ==
+         META_SCREENCAST_CURSOR_MODE_NORMAL)
+     {
+@@ -1260,18 +1406,29 @@
+   tracker = meta_backend_get_cursor_tracker (backend);
+   meta_cursor_tracker_get_pointer (tracker, &current, NULL);
+   stream_rect = mtk_rectangle_to_graphene_rect (rect);
+-  if (!meta_screen_cast_stream_src_get_visible_cursor (
+-        src, graphene_rect_contains_point (&stream_rect, &current), &painted))
++  cursor_visible = meta_screen_cast_stream_src_get_visible_cursor (
++    src, graphene_rect_contains_point (&stream_rect, &current), &painted);
++  if (was_frozen || priv->cursor_frozen)
++    {
++      // The exported cursor can cover pixels outside the local redraw clip.
++      g_autoptr (MtkRegion) region = mtk_region_create_rectangle (rect);
++
++      meta_screen_cast_stream_src_accumulate_damage (
++        src, META_SCREEN_CAST_RECORD_FLAG_NONE, region);
++    }
++  if (!cursor_visible)
+     return flags | CLUTTER_PAINT_FLAG_NO_CURSORS;
+ 
+-  if (graphene_point_equal (&current, &painted))
++  if (!priv->cursor_frozen)
+     return flags | CLUTTER_PAINT_FLAG_FORCE_CURSORS;
++  if (!priv->last_cursor_pipeline)
++    return flags | CLUTTER_PAINT_FLAG_NO_CURSORS;
+ 
+-  cursor_offset->x = painted.x - current.x;
+-  cursor_offset->y = painted.y - current.y;
++  *frozen_cursor_rect = priv->last_cursor_rect;
++  frozen_cursor_rect->origin.x += painted.x - priv->last_allowed_cursor.x;
++  frozen_cursor_rect->origin.y += painted.y - priv->last_allowed_cursor.y;
+ 
+-  return flags | CLUTTER_PAINT_FLAG_FORCE_CURSORS |
+-         CLUTTER_PAINT_FLAG_SCREEN_CAST_CURSOR_OFFSET;
++  return flags | CLUTTER_PAINT_FLAG_SCREEN_CAST_CURSOR_OFFSET;
+ }
+ 
+ void
+@@ -1282,17 +1439,19 @@
+                                                   ClutterColorState       *color_state)
+ {
+   MetaStage *stage = META_STAGE (meta_backend_get_stage (get_stream_backend (src)));
+-  graphene_point_t offset, previous_offset;
+-  ClutterPaintFlag flags = get_capture_paint_flags (src, rect, &offset);
++  MetaScreenCastStreamSrcPrivate *priv =
++    meta_screen_cast_stream_src_get_instance_private (src);
++  graphene_rect_t frozen_cursor_rect;
++  ClutterPaintFlag flags = get_capture_paint_flags (src, rect, &frozen_cursor_rect);
+ 
+   if (flags & CLUTTER_PAINT_FLAG_SCREEN_CAST_CURSOR_OFFSET)
+-    previous_offset = meta_stage_set_screencast_cursor_offset (stage, &offset);
++    meta_stage_set_screencast_cursor (stage, priv->last_cursor_pipeline, &frozen_cursor_rect);
+ 
+   clutter_stage_paint_to_framebuffer (CLUTTER_STAGE (stage), framebuffer,
+                                       rect, scale, color_state, flags);
+ 
+   if (flags & CLUTTER_PAINT_FLAG_SCREEN_CAST_CURSOR_OFFSET)
+-    meta_stage_set_screencast_cursor_offset (stage, &previous_offset);
++    meta_stage_set_screencast_cursor (stage, NULL, NULL);
+ }
+ 
+ gboolean
+@@ -1305,12 +1464,14 @@
+                                              GError                 **error)
+ {
+   MetaStage *stage = META_STAGE (meta_backend_get_stage (get_stream_backend (src)));
+-  graphene_point_t offset, previous_offset;
+-  ClutterPaintFlag flags = get_capture_paint_flags (src, rect, &offset);
++  MetaScreenCastStreamSrcPrivate *priv =
++    meta_screen_cast_stream_src_get_instance_private (src);
++  graphene_rect_t frozen_cursor_rect;
++  ClutterPaintFlag flags = get_capture_paint_flags (src, rect, &frozen_cursor_rect);
+   gboolean success;
+ 
+   if (flags & CLUTTER_PAINT_FLAG_SCREEN_CAST_CURSOR_OFFSET)
+-    previous_offset = meta_stage_set_screencast_cursor_offset (stage, &offset);
++    meta_stage_set_screencast_cursor (stage, priv->last_cursor_pipeline, &frozen_cursor_rect);
+ 
+   success = clutter_stage_paint_to_buffer (CLUTTER_STAGE (stage), rect, scale,
+                                            data, stride,
+@@ -1318,7 +1479,7 @@
+                                            color_state, flags, error);
+ 
+   if (flags & CLUTTER_PAINT_FLAG_SCREEN_CAST_CURSOR_OFFSET)
+-    meta_stage_set_screencast_cursor_offset (stage, &previous_offset);
++    meta_stage_set_screencast_cursor (stage, NULL, NULL);
+ 
+   return success;
+ }
+@@ -1543,6 +1704,7 @@
+                            "Meta::ScreenCastStreamSrc::maybe_record_frame_with_timestamp()");
+ 
+   if ((flags & META_SCREEN_CAST_RECORD_FLAG_CURSOR_ONLY) &&
++      !priv->cursor_frozen &&
+       klass->is_cursor_metadata_valid &&
+       klass->is_cursor_metadata_valid (src))
+     {
+@@ -1622,6 +1784,11 @@
+       META_STAGE (meta_backend_get_stage (get_stream_backend (src))));
+ 
+   priv->has_last_allowed_cursor = FALSE;
++  priv->cursor_frozen = FALSE;
++  priv->cursor_was_frozen = FALSE;
++  priv->cursor_rejoin_sample_us = 0;
++  g_clear_pointer (&priv->last_cursor_bitmap, g_bytes_unref);
++  g_clear_object (&priv->last_cursor_pipeline);
+ 
+   priv->is_enabled = FALSE;
+ }
+@@ -2944,6 +3111,10 @@
+ 
+           priv->layout = *layout;
+           priv->has_last_allowed_cursor = FALSE;
++          priv->cursor_frozen = FALSE;
++          priv->cursor_rejoin_sample_us = 0;
++          g_clear_pointer (&priv->last_cursor_bitmap, g_bytes_unref);
++          g_clear_object (&priv->last_cursor_pipeline);
+           region = mtk_region_create_rectangle (layout);
+           meta_screen_cast_stream_src_accumulate_damage (src, flag, region);
+         }
+--- a/src/backends/meta-screen-cast-stream-src.h
++++ b/src/backends/meta-screen-cast-stream-src.h
+@@ -196,6 +196,11 @@
+                                                                    int                      x,
+                                                                    int                      y);
+ 
++gboolean meta_screen_cast_stream_src_cursor_bitmap_should_refresh (MetaScreenCastStreamSrc *src);
++gboolean meta_screen_cast_stream_src_set_frozen_cursor_metadata (MetaScreenCastStreamSrc *src,
++                                                                  struct spa_meta_cursor  *cursor,
++                                                                  int x,
++                                                                  int y);
+ void meta_screen_cast_stream_src_set_cursor_sprite_metadata (MetaScreenCastStreamSrc *src,
+                                                              struct spa_meta_cursor  *spa_meta_cursor,
+                                                              ClutterCursor           *cursor,
+--- a/src/backends/meta-stage-private.h
++++ b/src/backends/meta-stage-private.h
+@@ -86,7 +86,10 @@
+ 
+ gboolean meta_stage_is_screencast_scanout_inhibited (MetaStage *stage);
+ 
+-graphene_point_t meta_stage_set_screencast_cursor_offset (MetaStage              *stage,
+-                                                          const graphene_point_t *offset);
++CoglPipeline * meta_stage_copy_cursor_overlay (MetaStage       *stage,
++                                                  graphene_rect_t *rect);
++void meta_stage_set_screencast_cursor (MetaStage             *stage,
++                                       CoglPipeline          *pipeline,
++                                       const graphene_rect_t *rect);
+ 
+ G_END_DECLS
+--- a/src/backends/meta-stage.c
++++ b/src/backends/meta-stage.c
+@@ -68,7 +68,8 @@
+   GList *overlays;
+ 
+   unsigned int n_filtered_streams;
+-  graphene_point_t screencast_cursor_offset;
++  CoglPipeline *screencast_cursor_pipeline;
++  graphene_rect_t screencast_cursor_rect;
+ };
+ 
+ G_DEFINE_TYPE (MetaStage, meta_stage, CLUTTER_TYPE_STAGE);
+@@ -191,12 +192,6 @@
+     }
+ 
+   rect = overlay->current_rect;
+-  if (clutter_paint_context_get_paint_flags (paint_context) &
+-      CLUTTER_PAINT_FLAG_SCREEN_CAST_CURSOR_OFFSET)
+-    {
+-      rect.origin.x += overlay->stage->screencast_cursor_offset.x;
+-      rect.origin.y += overlay->stage->screencast_cursor_offset.y;
+-    }
+ 
+   framebuffer = clutter_paint_context_get_framebuffer (paint_context);
+   cogl_framebuffer_draw_rectangle (framebuffer,
+@@ -298,7 +293,22 @@
+                                 META_STAGE_WATCH_AFTER_ACTOR_PAINT);
+     }
+ 
+-  g_list_foreach (stage->overlays, (GFunc) meta_overlay_paint, paint_context);
++  if (stage->screencast_cursor_pipeline &&
++      (clutter_paint_context_get_paint_flags (paint_context) &
++       CLUTTER_PAINT_FLAG_SCREEN_CAST_CURSOR_OFFSET))
++    {
++      const graphene_rect_t *rect = &stage->screencast_cursor_rect;
++
++      cogl_framebuffer_draw_rectangle (
++        clutter_paint_context_get_framebuffer (paint_context),
++        stage->screencast_cursor_pipeline,
++        rect->origin.x, rect->origin.y,
++        rect->origin.x + rect->size.width, rect->origin.y + rect->size.height);
++    }
++  else
++    {
++      g_list_foreach (stage->overlays, (GFunc) meta_overlay_paint, paint_context);
++    }
+ 
+   if (view)
+     {
+@@ -626,13 +636,30 @@
+   return stage->n_filtered_streams > 0 && meta_stage_has_screencast_exclusions ();
+ }
+ 
+-graphene_point_t
+-meta_stage_set_screencast_cursor_offset (MetaStage              *stage,
+-                                        const graphene_point_t *offset)
++CoglPipeline *
++meta_stage_copy_cursor_overlay (MetaStage       *stage,
++                                graphene_rect_t *rect)
+ {
+-  graphene_point_t previous_offset = stage->screencast_cursor_offset;
++  MetaOverlay *overlay;
++
++  if (!stage->overlays)
++    return NULL;
++
++  overlay = stage->overlays->data;
++  if (!overlay->texture)
++    return NULL;
+ 
+-  stage->screencast_cursor_offset = *offset;
++  *rect = overlay->current_rect;
++  return cogl_pipeline_copy (overlay->pipeline);
++}
+ 
+-  return previous_offset;
++void
++meta_stage_set_screencast_cursor (MetaStage             *stage,
++                                  CoglPipeline          *pipeline,
++                                  const graphene_rect_t *rect)
++{
++  stage->screencast_cursor_pipeline = pipeline;
++  if (rect)
++    stage->screencast_cursor_rect = *rect;
+ }
++
