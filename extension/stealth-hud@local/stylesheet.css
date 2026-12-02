@@ -3,22 +3,25 @@
 }
 
 .stealth-hud-floating-button {
-    width: 40px;
-    height: 40px;
+    width: 72px;
+    height: 72px;
+    padding: 0;
     border-radius: 99px;
-    border: 1px solid #657587;
-    background-color: #17212c;
+    border: 2px solid transparent;
+    background-color: transparent;
     color: #ffffff;
 }
 
 .stealth-hud-floating-button:hover,
 .stealth-hud-floating-button:focus {
-    background-color: #33465b;
+    border-color: rgba(190, 207, 230, 0.72);
+    background-color: rgba(51, 70, 91, 0.25);
 }
 
 .stealth-hud-floating-button.frozen {
     border-color: #bef3d8;
-    background-color: #1f5947;
+    background-color: rgba(31, 89, 71, 0.35);
+    box-shadow: 0 0 10px rgba(190, 243, 216, 0.6);
 }
 
 .stealth-hud-quick-menu {
