@@ -1,4 +1,4 @@
-"""GNOME application window and binding of the four pages to the daemon."""
+"""GNOME application window and binding of its pages to the daemon."""
 import json
 from pathlib import Path
 
@@ -6,6 +6,7 @@ from .language import tr
 
 from gi.repository import Adw, Gio, GLib, Gtk
 
+from .ai_page import AiPage
 from .config_store import ConfigStore, DEFAULTS, ConfigError
 from .dbus_client import DaemonClient
 from .preview import SharePreview
@@ -43,16 +44,19 @@ class MainWindow(Adw.ApplicationWindow):
         self.teleprompter = TeleprompterPage(self)
         self.profiles = ProfilesPage(self)
         self.stealth = StealthPage(self)
+        self.ai = AiPage(self)
         self.pages = [
             (tr("Windows"), "view-conceal-symbolic", self.windows),
             (tr("Teleprompter"), "document-edit-symbolic", self.teleprompter),
             (tr("Profiles & Rules"), "preferences-system-symbolic", self.profiles),
             (tr("Stealth & Capture"), "security-high-symbolic", self.stealth),
+            (tr("AI Companion"), "audio-input-microphone-symbolic", self.ai),
         ]
         self._configure_actions()
         self._build_sidebar()
         self._build_content()
         self.bus = DaemonClient(self.on_connection, self.on_signal)
+        self.ai.bind_client(self.bus)
         self.refresh_config()
         self._status_ui()
         self.connect("close-request", self._close)
@@ -236,6 +240,7 @@ class MainWindow(Adw.ApplicationWindow):
             self.status = {}
             self.windows.populate([])
             self.teleprompter.live_budget({})
+            self.ai.daemon_disconnected()
             self._status_ui()
 
     def on_signal(self, signal, args):
@@ -259,6 +264,7 @@ class MainWindow(Adw.ApplicationWindow):
     def _budget(self, value, error):
         if not error and isinstance(value, dict):
             self.teleprompter.live_budget(value)
+            self.ai.live_budget(value)
 
     def refresh_status(self):
         if not self.bus.connected or getattr(self, "status_pending", False):
@@ -423,6 +429,7 @@ class MainWindow(Adw.ApplicationWindow):
 
     def _close(self, *_):
         self.closing = True
+        self.ai.shutdown()
         self.teleprompter.flush()
         if self.capture_timer:
             GLib.source_remove(self.capture_timer)

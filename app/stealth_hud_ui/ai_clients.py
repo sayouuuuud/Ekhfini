@@ -1,0 +1,164 @@
+"""Groq transcription and the Gemini streaming REST API."""
+import json
+
+from .ai_secrets import valid_model
+from .language import tr
+
+GROQ_API = "https://api.groq.com/openai/v1"
+GEMINI_MODELS = "https://generativelanguage.googleapis.com/v1beta/models"
+
+
+class AiError(RuntimeError):
+    """An error safe to display without request data or credentials."""
+
+
+def _httpx():
+    try:
+        import httpx
+    except ImportError:
+        raise AiError(tr("The system Python httpx package is unavailable.")) from None
+    return httpx
+
+
+def _sse_data(lines, cancel_event):
+    data = []
+    for line in lines:
+        if cancel_event is not None and cancel_event.is_set():
+            return
+        if not line:
+            if data:
+                yield "\n".join(data)
+                data.clear()
+            continue
+        field, separator, value = line.partition(":")
+        if field == "data" and separator:
+            data.append(value.removeprefix(" "))
+    if data:
+        yield "\n".join(data)
+
+
+class _Provider:
+    def __init__(self, key):
+        self._httpx = _httpx()
+        self._client = self._httpx.Client(
+            headers=self._headers(key),
+            timeout=self._httpx.Timeout(connect=5, read=30, write=10, pool=5),
+        )
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self._client.close()
+
+    def _check(self, response):
+        status = response.status_code
+        if 200 <= status < 300:
+            return
+        if status in (401, 403):
+            message = tr("{provider} rejected the API key or access to the model.")
+        elif status == 429:
+            retry = response.headers.get("retry-after", "")
+            if retry.isascii() and retry.isdecimal() and len(retry) <= 8:
+                raise AiError(tr("{provider} rate limit reached. Try again in {seconds} seconds.")
+                              .format(provider=self.name, seconds=int(retry)))
+            message = tr("{provider} rate limit reached. Try again shortly.")
+        else:
+            message = tr("{provider} returned HTTP {status}.")
+        raise AiError(message.format(provider=self.name, status=status))
+
+    def _network_error(self, error):
+        message = (tr("{provider} did not respond in time.") if isinstance(error, self._httpx.TimeoutException)
+                   else tr("Could not connect to {provider}."))
+        return AiError(message.format(provider=self.name))
+
+    def _request(self, method, url, **kwargs):
+        try:
+            response = self._client.request(method, url, **kwargs)
+            self._check(response)
+            return response
+        except self._httpx.RequestError as error:
+            raise self._network_error(error) from None
+
+
+class GroqSttClient(_Provider):
+    name = "Groq"
+
+    def _headers(self, key):
+        return {"Authorization": f"Bearer {key}"}
+
+    def transcribe(self, wav_bytes, model="whisper-large-v3-turbo", language="en"):
+        response = self._request("POST", f"{GROQ_API}/audio/transcriptions",
+                                 files={"file": ("clip.wav", wav_bytes, "audio/wav")},
+                                 data={"model": model, "language": language, "response_format": "json"})
+        try:
+            text = response.json()["text"]
+            if isinstance(text, str):
+                return text.strip()
+        except (ValueError, KeyError, TypeError):
+            pass
+        raise AiError(tr("Groq returned an invalid transcript."))
+
+    def test(self):
+        self._request("GET", f"{GROQ_API}/models")
+
+
+class GeminiStreamClient(_Provider):
+    name = "Gemini"
+
+    def _headers(self, key):
+        return {"x-goog-api-key": key}
+
+    def _model_url(self, model):
+        if not valid_model(model):
+            raise AiError(tr("Enter a valid Gemini model ID."))
+        return f"{GEMINI_MODELS}/{model}"
+
+    def stream_answer(self, system_prompt, contents, model="gemini-2.5-flash", cancel_event=None):
+        if cancel_event is not None and cancel_event.is_set():
+            return
+        url = f"{self._model_url(model)}:streamGenerateContent"
+        payload = {
+            "system_instruction": {"parts": [{"text": system_prompt}]},
+            "contents": contents,
+            "generationConfig": {"temperature": 0.4, "maxOutputTokens": 450},
+        }
+        try:
+            with self._client.stream("POST", url, params={"alt": "sse"}, json=payload) as response:
+                self._check(response)
+                for data in _sse_data(response.iter_lines(), cancel_event):
+                    data = data.strip()
+                    if data == "[DONE]":
+                        return
+                    if not data:
+                        continue
+                    for text in self._answer_parts(data):
+                        if cancel_event is not None and cancel_event.is_set():
+                            return
+                        yield text
+        except self._httpx.RequestError as error:
+            raise self._network_error(error) from None
+
+    @staticmethod
+    def _answer_parts(data):
+        try:
+            candidates = json.loads(data).get("candidates", [])
+            for part in candidates[0].get("content", {}).get("parts", []) if candidates else []:
+                text = part.get("text")
+                if isinstance(text, str) and text and part.get("thought") is not True:
+                    yield text.replace("\0", "")
+        except (ValueError, AttributeError, TypeError, KeyError, IndexError):
+            raise AiError(tr("Gemini returned an invalid answer stream.")) from None
+
+    def test(self, model):
+        self._request("GET", self._model_url(model))
+
+
+def test_groq(api_key):
+    with GroqSttClient(api_key) as client:
+        client.test()
+
+
+def test_gemini(api_key, model):
+    with GeminiStreamClient(api_key) as client:
+        client.test(model)

@@ -41,6 +41,76 @@ Windows|النوافذ
 Teleprompter|شريط التلقين
 Profiles & Rules|ملفات التعريف والقواعد
 Stealth & Capture|الإخفاء والالتقاط
+AI Companion|مساعد الذكاء الاصطناعي
+Live AI Companion|مساعد الذكاء الاصطناعي المباشر
+Audio from the selected sources goes to Groq for transcription. Transcripts and interview context go to Gemini when you generate an answer.|يُرسل الصوت من المصادر المختارة إلى Groq لتحويله إلى نص. ويُرسل النص وسياق المقابلة إلى Gemini عند إنشاء إجابة.
+Session|الجلسة
+Start Listening|ابدأ الاستماع
+Stop Listening|أوقف الاستماع
+Live Actions|إجراءات الجلسة
+Answer Now|أجب الآن
+Clear History|امسح السجل
+Recent Transcript|آخر نص مسجّل
+Interviewer|المُحاوِر
+You|أنت
+API Keys (Saved Locally)|مفاتيح API (محفوظة محليًا)
+Groq API Key|مفتاح Groq API
+Gemini API Key|مفتاح Gemini API
+API Connections|اتصالات API
+Save Keys|احفظ المفاتيح
+Test Connection|اختبر الاتصال
+Model & Trigger Settings|إعدادات النماذج وطريقة بدء الإجابة
+Settings changes apply the next time you start listening.|تسري تغييرات الإعدادات عند بدء الاستماع مرة أخرى.
+Gemini Model|نموذج Gemini
+Groq STT Model|نموذج Groq لتحويل الكلام إلى نص
+Trigger Mode|طريقة بدء الإجابة
+Auto on Interviewer Pause|تلقائي عند توقف المُحاوِر عن الكلام
+Manual (“Answer Now” Only)|يدوي (بزر «أجب الآن» فقط)
+Listen to My Mic for Context|استمع إلى المايك لإضافة كلامي إلى السياق
+Auto-Show Teleprompter on Answer|أظهر شريط التلقين تلقائيًا عند الإجابة
+Pause Detection (ms)|مدة التوقف عن الكلام (ملّي ثانية)
+Interview Context (Role / Resume Notes)|سياق المقابلة (الوظيفة أو ملاحظات السيرة الذاتية)
+Interview Context|سياق المقابلة
+Role and Resume Notes|الوظيفة وملاحظات السيرة الذاتية
+Save Context|احفظ السياق
+Could not load AI Companion settings.|تعذّر تحميل إعدادات المساعد.
+Could not load AI Companion keys.|تعذّر تحميل مفاتيح المساعد.
+Could not load AI Companion settings or keys.|تعذّر تحميل إعدادات المساعد أو مفاتيحه.
+Could not save the AI Companion keys.|تعذّر حفظ مفاتيح المساعد.
+Could not save the AI Companion settings.|تعذّر حفظ إعدادات المساعد.
+API keys saved locally.|تم حفظ مفاتيح API محليًا.
+Enter a valid Gemini model ID.|أدخل مُعرّفًا صالحًا لنموذج Gemini.
+Gemini model saved.|تم حفظ نموذج Gemini.
+Interview context is limited to {count} characters.|الحد الأقصى لسياق المقابلة هو {count} حرفًا.
+Interview context saved.|تم حفظ سياق المقابلة.
+Enter both API keys to test the connection.|أدخل مفتاحَي API لاختبار الاتصال.
+Could not test the API connections.|تعذّر اختبار اتصالات API.
+Groq and Gemini connections succeeded.|نجح الاتصال بـGroq وGemini.
+The system Python httpx package is unavailable.|حزمة httpx غير متاحة في Python النظام.
+{provider} rejected the API key or access to the model.|رفض {provider} مفتاح API أو صلاحية الوصول إلى النموذج.
+{provider} rate limit reached. Try again in {seconds} seconds.|تم بلوغ حد الطلبات لدى {provider}. حاول مجددًا بعد {seconds} ثانية.
+{provider} rate limit reached. Try again shortly.|تم بلوغ حد الطلبات لدى {provider}. حاول مرة أخرى بعد قليل.
+{provider} returned HTTP {status}.|أرجع {provider} رمز HTTP ‏{status}.
+{provider} did not respond in time.|لم يردّ {provider} في الوقت المحدد.
+Could not connect to {provider}.|تعذّر الاتصال بـ{provider}.
+Groq returned an invalid transcript.|أرجع Groq نصًا بتنسيق غير صالح.
+Gemini returned an invalid answer stream.|أرجع Gemini بث إجابة بتنسيق غير صالح.
+Gemini returned no answer.|لم يُرجع Gemini إجابة.
+Connect the Teleprompter before starting the AI Companion.|وصّل شريط التلقين قبل بدء تشغيل المساعد.
+Save both API keys before starting.|احفظ مفتاحَي API قبل البدء.
+Connecting to audio…|جاري الاتصال بالصوت…
+Could not start the AI Companion.|تعذّر بدء تشغيل المساعد.
+Could not find the PipeWire audio devices.|تعذّر العثور على أجهزة الصوت في PipeWire.
+Select a playback device in Sound Settings before starting.|اختر جهاز إخراج من إعدادات الصوت قبل البدء.
+Select a microphone in Sound Settings or turn off microphone context.|اختر ميكروفونًا من إعدادات الصوت أو أوقِف استخدام المايك لإضافة كلامك إلى السياق.
+The PipeWire recording stream ended.|انتهى بث التسجيل من PipeWire.
+Could not start pw-record.|تعذّر تشغيل pw-record.
+Listening…|جاري الاستماع…
+Transcribing…|جاري تحويل الكلام إلى نص…
+No interviewer speech yet.|لسه مفيش كلام من المُحاوِر.
+Streaming Answer…|جاري بث الإجابة…
+AI Answer|إجابة الذكاء الاصطناعي
+The Teleprompter could not display the answer.|تعذّر عرض الإجابة على شريط التلقين.
 Appearance & Language|المظهر واللغة
 App Language|لغة التطبيق
 Close and reopen Stealth HUD to apply the language.|أغلق Stealth HUD وافتحه لتطبيق اللغة.
