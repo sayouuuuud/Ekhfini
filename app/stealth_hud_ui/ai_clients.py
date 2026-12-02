@@ -1,7 +1,7 @@
 """Groq transcription and the Gemini streaming REST API."""
 import json
 
-from .ai_secrets import valid_model
+from .ai_secrets import valid_groq_chat_model, valid_model
 from .language import tr
 
 GROQ_API = "https://api.groq.com/openai/v1"
@@ -10,6 +10,9 @@ GEMINI_MODELS = "https://generativelanguage.googleapis.com/v1beta/models"
 
 class AiError(RuntimeError):
     """An error safe to display without request data or credentials."""
+    def __init__(self, message, *, retryable=False):
+        super().__init__(message)
+        self.retryable = retryable
 
 
 def _httpx():
@@ -61,16 +64,17 @@ class _Provider:
             retry = response.headers.get("retry-after", "")
             if retry.isascii() and retry.isdecimal() and len(retry) <= 8:
                 raise AiError(tr("{provider} rate limit reached. Try again in {seconds} seconds.")
-                              .format(provider=self.name, seconds=int(retry)))
+                              .format(provider=self.name, seconds=int(retry)), retryable=True)
             message = tr("{provider} rate limit reached. Try again shortly.")
         else:
             message = tr("{provider} returned HTTP {status}.")
-        raise AiError(message.format(provider=self.name, status=status))
+        raise AiError(message.format(provider=self.name, status=status),
+                      retryable=status in (404, 429) or 500 <= status <= 599)
 
     def _network_error(self, error):
         message = (tr("{provider} did not respond in time.") if isinstance(error, self._httpx.TimeoutException)
                    else tr("Could not connect to {provider}."))
-        return AiError(message.format(provider=self.name))
+        return AiError(message.format(provider=self.name), retryable=True)
 
     def _request(self, method, url, **kwargs):
         try:
@@ -152,6 +156,36 @@ class GeminiStreamClient(_Provider):
 
     def test(self, model):
         self._request("GET", self._model_url(model))
+
+
+class GroqChatClient(_Provider):
+    name = "Groq"
+
+    def _headers(self, key):
+        return {"Authorization": f"Bearer {key}"}
+
+    def stream_answer(self, messages, model="openai/gpt-oss-20b", cancel_event=None):
+        if not valid_groq_chat_model(model):
+            raise AiError(tr("Enter a valid Groq model ID."))
+        if cancel_event is not None and cancel_event.is_set():
+            return
+        payload = {"model": model, "messages": messages, "temperature": 0.4,
+                   "max_tokens": 450, "stream": True}
+        try:
+            with self._client.stream("POST", f"{GROQ_API}/chat/completions", json=payload) as response:
+                self._check(response)
+                for data in _sse_data(response.iter_lines(), cancel_event):
+                    if data.strip() == "[DONE]":
+                        return
+                    try:
+                        choices = json.loads(data).get("choices", [])
+                        content = choices[0].get("delta", {}).get("content") if choices else None
+                        if isinstance(content, str) and content:
+                            yield content.replace("\0", "")
+                    except (ValueError, AttributeError, TypeError, IndexError):
+                        raise AiError(tr("Groq returned an invalid answer stream.")) from None
+        except self._httpx.RequestError as error:
+            raise self._network_error(error) from None
 
 
 def test_groq(api_key):

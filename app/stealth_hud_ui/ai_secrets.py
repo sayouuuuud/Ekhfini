@@ -12,6 +12,10 @@ from .language import tr
 
 DEFAULT_AI_SETTINGS = {
     "gemini_model": "gemini-2.5-flash",
+    "fallback_gemini_model": "gemini-2.5-flash-lite",
+    "groq_fallback_enabled": True,
+    "groq_chat_model": "openai/gpt-oss-20b",
+    "answer_style": "concise",
     "groq_stt_model": "whisper-large-v3-turbo",
     "language": "en",
     "trigger_mode": "auto",
@@ -28,10 +32,15 @@ DEFAULT_AI_SETTINGS = {
 DEFAULT_KEYS = {"groq_api_key": "", "gemini_api_key": ""}
 MAX_CONTEXT = 24576
 MAX_CONTEXT_BYTES = 512 * 1024
+ANSWER_STYLES = ("concise", "star", "technical")
 
 
 def valid_model(model):
     return isinstance(model, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", model) is not None
+
+
+def valid_groq_chat_model(model):
+    return isinstance(model, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_./-]{0,127}", model) is not None
 
 
 def valid_key(key):
@@ -81,6 +90,10 @@ def read_context_file(path, max_chars=MAX_CONTEXT) -> str:
 def _validate_settings(settings):
     return (
         valid_model(settings["gemini_model"])
+        and (settings["fallback_gemini_model"] == "" or valid_model(settings["fallback_gemini_model"]))
+        and type(settings["groq_fallback_enabled"]) is bool
+        and valid_groq_chat_model(settings["groq_chat_model"])
+        and settings["answer_style"] in ANSWER_STYLES
         and settings["groq_stt_model"] in ("whisper-large-v3-turbo", "whisper-large-v3")
         and isinstance(settings["language"], str)
         and re.fullmatch(r"[a-z]{2}", settings["language"]) is not None

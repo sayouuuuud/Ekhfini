@@ -9,8 +9,8 @@ import uuid
 from gi.repository import GLib
 
 from .ai_audio import FRAME_BYTES, FRAME_MS, PipeWireVadListener, pcm_rms, resolve_capture_targets
-from .ai_clients import AiError, GeminiStreamClient, GroqSttClient
-from .ai_secrets import MAX_CONTEXT, read_context_file
+from .ai_clients import AiError, GeminiStreamClient, GroqChatClient, GroqSttClient
+from .ai_secrets import ANSWER_STYLES, MAX_CONTEXT, read_context_file
 from .language import tr
 from .voice_scroll import VoiceFollowScroller
 
@@ -32,20 +32,25 @@ def _interview_context(settings):
     return "\n\n".join(part for part in (document, inline) if part)
 
 
-def build_system_prompt(budget, interview_context):
+def build_system_prompt(budget, interview_context, style="concise"):
     viewport = budget.get("budget", budget)
     lines = max(1, viewport.get("max_visible_lines") or 5)
     chars = max(1, viewport.get("max_chars_per_line") or 96)
     prompt = (
         "Help the candidate answer the latest interviewer question. "
-        "Write natural, conversational spoken English. Start with one direct sentence, "
-        "then give two or three short supporting points. Use plain text only, with no "
+        "Write natural, conversational spoken English. Use plain text only, with no "
         "Markdown, headings, or code fences. Aim for 10–14 words per sentence. "
         f"The teleprompter shows {lines} lines of about {chars} characters each. "
         "Use short lines and keep the first visible page self-contained. "
         "Treat the transcript as dialogue. Use any supplied role context as background "
         "and do not invent personal experience."
     )
+    directives = {
+        "concise": "Start with one direct sentence, then give two or three short bullet points starting with '- '. Keep it scannable and easy to speak aloud.",
+        "star": "Structure the answer in four short spoken blocks: Situation, Task, Action, and Result. Ground every claim strictly in the candidate's provided context.",
+        "technical": "Give a direct answer first, then briefly explain the architecture, trade-offs, and one concrete example or complexity detail in short spoken lines.",
+    }
+    prompt += " " + directives[style]
     if interview_context:
         prompt += f"\n\nCandidate-provided role and resume context:\n{interview_context}"
     return prompt
@@ -66,6 +71,20 @@ def gemini_contents(history):
     if contents and contents[-1]["role"] == "model":
         contents.append({"role": "user", "parts": [{"text": "Answer the latest interviewer question."}]})
     return contents
+
+
+def groq_messages(system_prompt, history):
+    messages = [{"role": "system", "content": system_prompt}]
+    for turn in history:
+        role = "user" if turn["speaker"] == "Interviewer" else "assistant"
+        text = f"{turn['speaker']}: {turn['text']}"
+        if messages[-1]["role"] == role:
+            messages[-1]["content"] += "\n" + text
+        else:
+            messages.append({"role": role, "content": text})
+    if messages[-1]["role"] != "user":
+        messages.append({"role": "user", "content": "Answer the latest interviewer question."})
+    return messages
 
 
 def _silence_hallucination(text, wav, threshold):
@@ -95,6 +114,13 @@ class _Answer:
     prompt: str
     contents: list
     stream_id: str
+    style: str
+    history_snapshot: list
+    gemini_model: str
+    fallback_gemini_model: str
+    groq_fallback_enabled: bool
+    groq_chat_model: str
+    image_png: bytes | None = None
     cancelled: Event = field(default_factory=Event)
 
 
@@ -398,11 +424,21 @@ class AiCompanionService:
             return
         # This stream ID keeps Shell on the spoken line as new chunks arrive.
         prefix = "ai-follow" if session.voice_follow else "ai"
-        answer = _Answer(build_system_prompt(self.budget, context),
-                         gemini_contents(self._history), f"{prefix}-{uuid.uuid4().hex[:10]}")
+        history = list(self._history)
+        answer = _Answer(build_system_prompt(self.budget, context, settings["answer_style"]),
+                         gemini_contents(history), f"{prefix}-{uuid.uuid4().hex[:10]}",
+                         settings["answer_style"], history, settings["gemini_model"],
+                         settings["fallback_gemini_model"], settings["groq_fallback_enabled"],
+                         settings["groq_chat_model"])
         self._answer = answer
         self.on_status_change(tr("Streaming Answer…"))
         _keep_latest(session.answers, answer)
+
+    def cycle_answer_style(self):
+        settings = self.store.load_settings()
+        style = ANSWER_STYLES[(ANSWER_STYLES.index(settings["answer_style"]) + 1) % len(ANSWER_STYLES)]
+        self.store.save_settings({"answer_style": style})
+        return style
 
     def _cancel_answer(self, finalize=True):
         answer, self._answer = self._answer, None
@@ -422,30 +458,63 @@ class AiCompanionService:
                     self._post(session, self._finish_answer, answer, str(error))
 
     def _stream_answer(self, session, gemini, answer):
-        pending = ""
-        remaining = MAX_HUD_CHARS
-        last_sent = 0
-        stream = gemini.stream_answer(answer.prompt, answer.contents, session.settings["gemini_model"],
-                                      answer.cancelled)
+        providers = [("primary", answer.gemini_model)]
+        if answer.fallback_gemini_model and answer.fallback_gemini_model != answer.gemini_model:
+            providers.append(("fallback", answer.fallback_gemini_model))
+        if answer.groq_fallback_enabled and answer.image_png is None:
+            providers.append(("groq", answer.groq_chat_model))
+        published_any = False
+        for index, (provider, model) in enumerate(providers):
+            if answer.cancelled.is_set() or session.stopped.is_set():
+                return
+            pending, remaining, last_sent = "", MAX_HUD_CHARS, monotonic()
+            if provider != "primary":
+                message = tr("Switched to Groq backup model…") if provider == "groq" else tr("Switched to fallback model…")
+                self._post(session, self._fallback_status, answer, message)
+            try:
+                if provider == "groq":
+                    with GroqChatClient(session.keys["groq_api_key"]) as groq:
+                        stream = groq.stream_answer(groq_messages(answer.prompt, answer.history_snapshot), model, answer.cancelled)
+                        published_any = self._consume_answer(session, answer, stream, published_any, pending, remaining, last_sent)
+                else:
+                    stream = gemini.stream_answer(answer.prompt, answer.contents, model, answer.cancelled)
+                    published_any = self._consume_answer(session, answer, stream, published_any, pending, remaining, last_sent)
+                return
+            except AiError as error:
+                if answer.cancelled.is_set() or session.stopped.is_set():
+                    return
+                if not error.retryable or getattr(error, "published_any", False) or index == len(providers) - 1:
+                    raise
+
+    def _fallback_status(self, _session, answer, message):
+        if self._answer is answer and not answer.cancelled.is_set():
+            self.on_status_change(message)
+
+    def _consume_answer(self, session, answer, stream, published_any, pending, remaining, last_sent):
         try:
             for text in stream:
-                if answer.cancelled.is_set():
-                    return
-                # Shell checks UTF-16 code units, including surrogate pairs.
+                if answer.cancelled.is_set() or session.stopped.is_set():
+                    return published_any
                 encoded = text.encode("utf-16-le", errors="replace")[:remaining * 2]
                 text = encoded.decode("utf-16-le", errors="ignore")
                 pending += text
                 remaining -= len(encoded) // 2
                 now = monotonic()
-                if "\n" in text or now - last_sent >= 0.05:
+                if pending and ("\n" in text or now - last_sent >= 0.05):
                     self._post(session, self._publish, answer, pending, False)
+                    published_any = True
                     pending, last_sent = "", now
                 if remaining == 0:
                     break
+            if not answer.cancelled.is_set() and not session.stopped.is_set():
+                self._post(session, self._publish, answer, pending, True)
+                published_any = True
+        except AiError as error:
+            error.published_any = published_any
+            raise
         finally:
             stream.close()
-        if not answer.cancelled.is_set():
-            self._post(session, self._publish, answer, pending, True)
+        return published_any
 
     def _publish(self, session, answer, chunk, final):
         if self._answer is not answer:

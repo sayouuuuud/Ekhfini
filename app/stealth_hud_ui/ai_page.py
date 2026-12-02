@@ -5,7 +5,7 @@ from gi.repository import Adw, GLib, Gtk
 
 from .ai_clients import AiError, test_gemini, test_groq
 from .ai_companion import AiCompanionService
-from .ai_secrets import AiStore, DEFAULT_AI_SETTINGS, DEFAULT_KEYS, MAX_CONTEXT, read_context_file, valid_key, valid_model
+from .ai_secrets import ANSWER_STYLES, AiStore, DEFAULT_AI_SETTINGS, DEFAULT_KEYS, MAX_CONTEXT, read_context_file, valid_key, valid_model
 from .language import tr
 from .widgets import button, button_row, choices, choose_file, group, spin, toggle
 
@@ -54,6 +54,14 @@ class AiPage(Adw.PreferencesPage):
         self.gemini_model = Adw.EntryRow(title=tr("Gemini Model"), show_apply_button=True)
         self.gemini_model.connect("apply", lambda *_: self._save_model(report=True))
         models.add(self.gemini_model)
+        self.fallback_model = Adw.EntryRow(title=tr("Fallback Gemini Model"), show_apply_button=True)
+        self.fallback_model.connect("apply", lambda *_: self._save_fallback_model(report=True))
+        models.add(self.fallback_model)
+        self.groq_fallback = toggle(models, tr("Use Groq Backup on Rate Limit"),
+                                    lambda value: self._save_setting("groq_fallback_enabled", value))
+        self.answer_style = choices(models, tr("Answer Style"),
+                                    (tr("Concise (Bullets)"), tr("STAR (Behavioral)"), tr("Technical Deep Dive")),
+                                    lambda index: self._choose("answer_style", ANSWER_STYLES, index))
         self.groq_model = choices(models, tr("Groq STT Model"), STT_MODELS,
                                   lambda index: self._choose("groq_stt_model", STT_MODELS, index))
         self.trigger = choices(models, tr("Trigger Mode"),
@@ -109,6 +117,9 @@ class AiPage(Adw.PreferencesPage):
         self.groq_key.set_text(keys["groq_api_key"])
         self.gemini_key.set_text(keys["gemini_api_key"])
         self.gemini_model.set_text(settings["gemini_model"])
+        self.fallback_model.set_text(settings["fallback_gemini_model"])
+        self.groq_fallback.set_active(settings["groq_fallback_enabled"])
+        self.answer_style.set_selected(ANSWER_STYLES.index(settings["answer_style"]))
         self.groq_model.set_selected(STT_MODELS.index(settings["groq_stt_model"]))
         self.trigger.set_selected(TRIGGER_MODES.index(settings["trigger_mode"]))
         self.mic.set_active(settings["listen_user_mic"])
@@ -159,6 +170,16 @@ class AiPage(Adw.PreferencesPage):
         saved = self._save_setting("gemini_model", model)
         if saved and report:
             self.host.toast(tr("Gemini model saved."))
+        return saved
+
+    def _save_fallback_model(self, report=False):
+        model = self.fallback_model.get_text().strip()
+        if model and not valid_model(model):
+            self.host.toast(tr("Enter a valid Gemini model ID."))
+            return False
+        saved = self._save_setting("fallback_gemini_model", model)
+        if saved and report:
+            self.host.toast(tr("Fallback model saved."))
         return saved
 
     def _save_context(self):
@@ -230,7 +251,7 @@ class AiPage(Adw.PreferencesPage):
     def _toggle_listening(self):
         if self.service.running:
             self.service.stop()
-        elif self._save_model():
+        elif self._save_model() and self._save_fallback_model():
             self.service.start()
 
     def _status_changed(self, message):

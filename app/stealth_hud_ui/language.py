@@ -62,6 +62,17 @@ Test Connection|اختبر الاتصال
 Model & Trigger Settings|إعدادات النماذج وطريقة بدء الإجابة
 Settings changes apply the next time you start listening.|تسري تغييرات الإعدادات عند بدء الاستماع مرة أخرى.
 Gemini Model|نموذج Gemini
+Answer Style|أسلوب الإجابة
+Concise (Bullets)|مختصر (نقاط سريعة)
+STAR (Behavioral)|منظم بأسلوب STAR (مواقف)
+Technical Deep Dive|تقني تفصيلي
+Fallback Gemini Model|نموذج Gemini الاحتياطي
+Use Groq Backup on Rate Limit|استخدام Groq كبديل تلقائي عند حد الطلبات
+Switched to fallback model…|تم التحويل إلى النموذج الاحتياطي…
+Switched to Groq backup model…|تم التحويل إلى بديل Groq الاحتياطي…
+Fallback model saved.|تم حفظ النموذج الاحتياطي.
+Enter a valid Groq model ID.|أدخل مُعرّفًا صالحًا لنموذج Groq.
+Groq returned an invalid answer stream.|أرجع Groq بث إجابة بتنسيق غير صالح.
 Groq STT Model|نموذج Groq لتحويل الكلام إلى نص
 Trigger Mode|طريقة بدء الإجابة
 Auto on Interviewer Pause|تلقائي عند توقف المُحاوِر عن الكلام
