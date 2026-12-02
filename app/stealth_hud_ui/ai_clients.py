@@ -157,6 +157,21 @@ class GeminiStreamClient(_Provider):
     def test(self, model):
         self._request("GET", self._model_url(model))
 
+    def generate_text(self, system_prompt, user_text, model="gemini-2.5-flash", max_tokens=900):
+        payload = {
+            "system_instruction": {"parts": [{"text": system_prompt}]},
+            "contents": [{"role": "user", "parts": [{"text": user_text}]}],
+            "generationConfig": {"temperature": 0.4, "maxOutputTokens": max_tokens},
+        }
+        response = self._request("POST", f"{self._model_url(model)}:generateContent", json=payload)
+        try:
+            text = "".join(self._answer_parts(response.text)).strip()
+        except AiError:
+            raise AiError(tr("Gemini returned an invalid review.")) from None
+        if not text:
+            raise AiError(tr("Gemini returned no review."))
+        return text
+
 
 class GroqChatClient(_Provider):
     name = "Groq"

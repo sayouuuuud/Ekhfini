@@ -36,6 +36,16 @@ class AiPage(Adw.PreferencesPage):
         actions.add_suffix(self.answer)
         actions.add_suffix(self.clear)
         live.add(actions)
+        export = Adw.ActionRow(title=tr("Session Export & Review"),
+                               subtitle=tr("Review sends the transcript to Gemini."), use_markup=False)
+        self.save_transcript_btn = button(tr("Save Transcript (.md)"), self._save_transcript)
+        self.review_btn = button(tr("Review Performance"), self._review_performance)
+        self.save_transcript_btn.set_sensitive(False)
+        self.review_btn.set_sensitive(False)
+        self._review_running = False
+        export.add_suffix(self.save_transcript_btn)
+        export.add_suffix(self.review_btn)
+        live.add(export)
         self.transcript = self._text_area(live, tr("Recent Transcript"), 90, editable=False)
 
         credentials = group(self, tr("API Keys (Saved Locally)"))
@@ -274,6 +284,62 @@ class AiPage(Adw.PreferencesPage):
         buffer.place_cursor(buffer.get_end_iter())
         self.transcript.scroll_mark_onscreen(buffer.get_insert())
         self.clear.set_sensitive(bool(turns))
+        self._update_export_buttons()
+
+    def _update_export_buttons(self):
+        available = self.service.has_session_log
+        if not available:
+            self._review_running = False
+        self.save_transcript_btn.set_sensitive(available)
+        self.review_btn.set_sensitive(available and not self._review_running)
+
+    def _save_transcript(self):
+        try:
+            path = self.service.save_transcript()
+        except (OSError, ValueError) as error:
+            self.host.toast(str(error) if isinstance(error, ValueError) else tr("Could not save the transcript."))
+        else:
+            self.host.toast(tr("Transcript saved."), folder=str(path.parent))
+
+    def _review_performance(self):
+        self._review_running = True
+        self._update_export_buttons()
+        self.status.set_subtitle(tr("Generating review…"))
+
+        def done(text, error):
+            if self._closed:
+                return
+            self._review_running = False
+            self._update_export_buttons()
+            self._status_changed(tr("Listening…") if self.service.ready else tr("Idle"))
+            if error:
+                self.host.toast(error)
+            else:
+                self._show_review(text)
+
+        self.service.generate_review(done)
+
+    def _show_review(self, text):
+        dialog = Adw.Dialog(title=tr("Interview Review"), content_width=640, content_height=500)
+        toolbar = Adw.ToolbarView()
+        header = Adw.HeaderBar()
+        save = button(tr("Save Review (.md)"), lambda: self._save_review(text))
+        header.pack_end(save)
+        toolbar.add_top_bar(header)
+        view = Gtk.TextView(editable=False, cursor_visible=False, wrap_mode=Gtk.WrapMode.WORD_CHAR,
+                            top_margin=16, bottom_margin=16, left_margin=16, right_margin=16)
+        view.get_buffer().set_text(text)
+        toolbar.set_content(Gtk.ScrolledWindow(child=view, vexpand=True))
+        dialog.set_child(toolbar)
+        dialog.present(self.host)
+
+    def _save_review(self, text):
+        try:
+            path = self.service.save_review_markdown(text)
+        except (OSError, ValueError) as error:
+            self.host.toast(str(error) if isinstance(error, ValueError) else tr("Could not save the review."))
+        else:
+            self.host.toast(tr("Review saved."), folder=str(path.parent))
 
     def live_budget(self, data):
         self.service.update_budget(data)

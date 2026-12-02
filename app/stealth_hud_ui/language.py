@@ -48,6 +48,23 @@ Session|الجلسة
 Start Listening|ابدأ الاستماع
 Stop Listening|أوقف الاستماع
 Live Actions|إجراءات الجلسة
+Session Export & Review|تصدير ومراجعة الجلسة
+Save Transcript (.md)|حفظ نص الجلسة (.md)
+Review Performance|مراجعة الأداء
+Review sends the transcript to Gemini.|تُرسل المراجعة نص الجلسة إلى Gemini.
+Interview Review|مراجعة المقابلة
+Save Review (.md)|حفظ المراجعة (.md)
+Transcript saved.|تم حفظ نص الجلسة.
+Review saved.|تم حفظ المراجعة.
+Generating review…|جاري إعداد التقييم…
+No transcript entries to save yet.|لا يوجد نص مسجّل للحفظ بعد.
+No transcript entries to review yet.|لا يوجد نص مسجّل للمراجعة بعد.
+Gemini returned no review.|لم يُرجع Gemini تقييمًا.
+Gemini returned an invalid review.|أرجع Gemini مراجعة بتنسيق غير صالح.
+Could not save the transcript.|تعذّر حفظ نص الجلسة.
+Could not save the review.|تعذّر حفظ المراجعة.
+Could not generate the interview review.|تعذّر إنشاء مراجعة المقابلة.
+Save your Gemini API key before requesting a review.|احفظ مفتاح Gemini API قبل طلب المراجعة.
 Answer Now|أجب الآن
 Clear History|امسح السجل
 Recent Transcript|آخر نص مسجّل

@@ -1,7 +1,11 @@
 """Coordinate audio transcription, Gemini answers, and the Shell teleprompter."""
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import datetime
+import os
+from pathlib import Path
 from queue import Empty, Full, Queue
+import tempfile
 from threading import Event, Lock, Thread
 from time import monotonic
 import uuid
@@ -16,6 +20,58 @@ from .voice_scroll import VoiceFollowScroller
 
 MAX_TRANSCRIPT_CHARS = 2000
 MAX_HUD_CHARS = 32768
+MAX_SESSION_LOG = 500
+MAX_REVIEW_CHARS = 32000
+DEFAULT_TRANSCRIPTS_DIR = Path.home() / "Documents" / "Ekhfini-Transcripts"
+OMITTED_NOTE = "[Earlier turns omitted for length]"
+
+
+def format_transcript_markdown(entries, title="Ekhfini Interview Transcript"):
+    lines = [f"# {title}"]
+    for entry in entries:
+        lines.append(f"\n## {entry['time']} — {entry['speaker']}\n\n{entry['text']}")
+    return "\n".join(lines) + "\n"
+
+
+def _review_transcript(entries):
+    items = [f"[{entry['time']}] {entry['speaker']}: {entry['text']}" for entry in entries]
+    text = "\n".join(items)
+    if len(text) <= MAX_REVIEW_CHARS:
+        return text
+    remaining = MAX_REVIEW_CHARS - len(OMITTED_NOTE) - 2
+    kept = []
+    for item in reversed(items):
+        needed = len(item) + bool(kept)
+        if needed > remaining:
+            if not kept:
+                kept.append(item[-remaining:])
+            break
+        kept.append(item)
+        remaining -= needed
+    return OMITTED_NOTE + "\n\n" + "\n".join(reversed(kept))
+
+
+def _save_markdown(text, prefix, directory):
+    directory = Path(directory or DEFAULT_TRANSCRIPTS_DIR)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y-%m-%d-%H%M%S")
+    fd, temporary = tempfile.mkstemp(prefix=".ekhfini-", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        number = 1
+        while True:
+            suffix = f"-{number}" if number > 1 else ""
+            path = directory / f"{prefix}-{stamp}{suffix}.md"
+            try:
+                os.link(temporary, path)
+                return path
+            except FileExistsError:
+                number += 1
+    finally:
+        Path(temporary).unlink(missing_ok=True)
 
 
 def _interview_context(settings):
@@ -169,6 +225,8 @@ class AiCompanionService:
         self.current_stream_id = None
         self.current_stream_text = ""
         self._history = deque()
+        self._session_log = deque(maxlen=MAX_SESSION_LOG)
+        self._review_generation = 0
         self._session = self._answer = None
         self._transcription_sessions = Queue(maxsize=1)
         self._answer_sessions = Queue(maxsize=1)
@@ -182,6 +240,77 @@ class AiCompanionService:
     @property
     def ready(self):
         return self.running and bool(self._session.listeners)
+
+    @property
+    def has_session_log(self):
+        return bool(self._session_log)
+
+    def _log_turn(self, speaker, text):
+        self._session_log.append({"time": datetime.now().strftime("%H:%M:%S"),
+                                  "speaker": speaker, "text": text})
+
+    def _redact_keys(self, text):
+        try:
+            for key in self.store.load_secrets().values():
+                if key:
+                    text = text.replace(key, "[REDACTED]")
+        except (OSError, ValueError):
+            raise ValueError(tr("Could not load AI Companion keys.")) from None
+        return text
+
+    def save_transcript(self, directory=None):
+        if not self.has_session_log:
+            raise ValueError(tr("No transcript entries to save yet."))
+        text = self._redact_keys(format_transcript_markdown(self._session_log))
+        return _save_markdown(text, "interview", directory)
+
+    def save_review_markdown(self, review_text, directory=None):
+        return _save_markdown(self._redact_keys(review_text), "review", directory)
+
+    def generate_review(self, on_done):
+        entries = [entry.copy() for entry in self._session_log if entry["speaker"] in ("Interviewer", "You")]
+        if not entries:
+            on_done(None, tr("No transcript entries to review yet."))
+            return
+        self._review_generation += 1
+        generation = self._review_generation
+
+        def run():
+            try:
+                settings = self.store.load_settings()
+                keys = self.store.load_secrets()
+                key = keys["gemini_api_key"]
+                if not key:
+                    raise AiError(tr("Save your Gemini API key before requesting a review."))
+                for entry in entries:
+                    for secret in keys.values():
+                        if secret:
+                            entry["text"] = entry["text"].replace(secret, "[REDACTED]")
+                text = _review_transcript(entries)
+                prompt = ("Review the candidate's actual interview answers. Provide concise Markdown "
+                          "sections titled Strengths, Areas to Improve, and Topics to Revisit. "
+                          "Use only the supplied transcript and do not invent evidence.")
+                with GeminiStreamClient(key) as client:
+                    try:
+                        review = client.generate_text(prompt, text, settings["gemini_model"])
+                    except AiError as error:
+                        fallback = settings["fallback_gemini_model"]
+                        if not error.retryable or not fallback or fallback == settings["gemini_model"]:
+                            raise
+                        review = client.generate_text(prompt, text, fallback)
+                result, error = review, None
+            except AiError as exc:
+                result, error = None, str(exc)
+            except (OSError, ValueError):
+                result, error = None, tr("Could not generate the interview review.")
+
+            def deliver():
+                if not self._closed and generation == self._review_generation:
+                    on_done(result, error)
+                return GLib.SOURCE_REMOVE
+            GLib.idle_add(deliver)
+
+        Thread(target=run, daemon=True).start()
 
     def update_budget(self, budget):
         previous = self.budget.get("mode")
@@ -215,6 +344,8 @@ class AiCompanionService:
                 self.on_status_change(str(error))
                 return
         self._history = deque(maxlen=settings["max_history_turns"])
+        self._session_log.clear()
+        self._review_generation += 1
         self.on_transcript_update([])
         self._session = session = _Session(settings, keys)
         self.current_stream_id, self.current_stream_text = None, ""
@@ -476,6 +607,7 @@ class AiCompanionService:
             return
         if text:
             self._history.append({"speaker": speaker, "text": text})
+            self._log_turn("You" if speaker == "Candidate" else speaker, text)
             self.on_transcript_update(list(self._history))
         if (text and speaker == "Interviewer" and session.settings["trigger_mode"] == "auto"
                 and not session.awaiting_manual):
@@ -507,6 +639,8 @@ class AiCompanionService:
     def clear_history(self):
         self._cancel_answer()
         self._history.clear()
+        self._session_log.clear()
+        self._review_generation += 1
         self.on_transcript_update([])
         if self.running:
             self._session.history_generation += 1
@@ -644,6 +778,9 @@ class AiCompanionService:
                 if error or ok is not True:
                     self._finish_answer(session, answer, tr("The Teleprompter could not display the answer."))
                 elif method == "AppendStreamChunk" and args[-1]:
+                    if self.current_stream_text.strip():
+                        self._log_turn("AI Answer", self.current_stream_text.strip())
+                        self.on_transcript_update(list(self._history))
                     self._answer = None
                     self.on_status_change(tr("Listening…"))
 
