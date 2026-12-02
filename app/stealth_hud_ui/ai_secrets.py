@@ -3,9 +3,12 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import tempfile
 
 from gi.repository import GLib
+
+from .language import tr
 
 DEFAULT_AI_SETTINGS = {
     "gemini_model": "gemini-2.5-flash",
@@ -20,9 +23,11 @@ DEFAULT_AI_SETTINGS = {
     "vad_threshold": 0.015,
     "max_history_turns": 12,
     "interview_context": "",
+    "context_file": None,
 }
 DEFAULT_KEYS = {"groq_api_key": "", "gemini_api_key": ""}
-MAX_CONTEXT = 8192
+MAX_CONTEXT = 24576
+MAX_CONTEXT_BYTES = 512 * 1024
 
 
 def valid_model(model):
@@ -31,6 +36,46 @@ def valid_model(model):
 
 def valid_key(key):
     return isinstance(key, str) and len(key) <= 512 and all(32 < ord(char) < 127 for char in key)
+
+
+def _valid_context_path(path):
+    if path is None:
+        return True
+    if (not isinstance(path, str) or not 0 < len(path) <= 4096
+            or "\0" in path or not (Path(path).is_absolute() or path.startswith("~/"))):
+        return False
+    try:
+        path.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def read_context_file(path, max_chars=MAX_CONTEXT) -> str:
+    try:
+        # Nonblocking open lets us reject named pipes without waiting for a writer.
+        fd = os.open(Path(path).expanduser(), os.O_RDONLY | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError(tr("Could not read the selected context file."))
+            if info.st_size > MAX_CONTEXT_BYTES:
+                raise ValueError(tr("The selected context file exceeds 512 KiB."))
+            data = stream.read(MAX_CONTEXT_BYTES + 1)
+    except FileNotFoundError:
+        raise ValueError(tr("The selected context file was not found.")) from None
+    except (OSError, RuntimeError):
+        raise ValueError(tr("Could not read the selected context file.")) from None
+
+    if len(data) > MAX_CONTEXT_BYTES:
+        raise ValueError(tr("The selected context file exceeds 512 KiB."))
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise ValueError(tr("The selected context file must be UTF-8 text.")) from None
+    if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", text):
+        raise ValueError(tr("The selected context file must be UTF-8 text."))
+    return text.replace("\r\n", "\n").replace("\r", "\n")[:max_chars].rstrip()
 
 
 def _validate_settings(settings):
@@ -53,6 +98,7 @@ def _validate_settings(settings):
         and 2 <= settings["max_history_turns"] <= 40
         and isinstance(settings["interview_context"], str)
         and len(settings["interview_context"]) <= MAX_CONTEXT
+        and _valid_context_path(settings["context_file"])
     )
 
 

@@ -1,4 +1,6 @@
 """Shared builders for Adwaita preferences controls."""
+from pathlib import Path
+
 from gi.repository import Adw, Gio, GLib, Gtk
 
 from .language import tr
@@ -69,3 +71,33 @@ def choose_directory(parent, current, callback):
             callback(file.get_path())
 
     dialog.select_folder(parent, None, done)
+
+
+def choose_file(parent, current, callback, title, patterns):
+    dialog = Gtk.FileDialog(title=title)
+    if current:
+        path = Path(current).expanduser()
+        if path.exists():
+            folder = path if path.is_dir() else path.parent
+            dialog.set_initial_folder(Gio.File.new_for_path(str(folder)))
+
+    supported = Gtk.FileFilter(name=tr("Supported Files"))
+    for pattern in patterns:
+        supported.add_pattern(pattern)
+    all_files = Gtk.FileFilter(name=tr("All Files"))
+    all_files.add_pattern("*")
+    filters = Gio.ListStore.new(Gtk.FileFilter)
+    filters.append(supported)
+    filters.append(all_files)
+    dialog.set_filters(filters)
+    dialog.set_default_filter(supported)
+
+    def done(widget, result):
+        try:
+            file = widget.open_finish(result)
+        except GLib.Error:
+            return
+        if file and (path := file.get_path()):
+            callback(path)
+
+    dialog.open(parent, None, done)

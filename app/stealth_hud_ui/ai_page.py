@@ -5,9 +5,9 @@ from gi.repository import Adw, GLib, Gtk
 
 from .ai_clients import AiError, test_gemini, test_groq
 from .ai_companion import AiCompanionService
-from .ai_secrets import AiStore, DEFAULT_AI_SETTINGS, DEFAULT_KEYS, MAX_CONTEXT, valid_key, valid_model
+from .ai_secrets import AiStore, DEFAULT_AI_SETTINGS, DEFAULT_KEYS, MAX_CONTEXT, read_context_file, valid_key, valid_model
 from .language import tr
-from .widgets import button, button_row, choices, group, spin, toggle
+from .widgets import button, button_row, choices, choose_file, group, spin, toggle
 
 STT_MODELS = ("whisper-large-v3-turbo", "whisper-large-v3")
 TRIGGER_MODES = ("auto", "manual")
@@ -71,6 +71,10 @@ class AiPage(Adw.PreferencesPage):
                                 lambda value: self._save_setting("reading_wpm", int(value)))
 
         context = group(self, tr("Interview Context (Role / Resume Notes)"))
+        self.context_file_row, _ = button_row(context, tr("Context File (.md / .txt)"),
+                                              tr("Choose File…"), self._choose_context_file)
+        self.clear_context_file = button(tr("Clear"), lambda: self._set_context_file(None))
+        self.context_file_row.add_suffix(self.clear_context_file)
         self.context = self._text_area(context, tr("Interview Context"), 100)
         button_row(context, tr("Role and Resume Notes"), tr("Save Context"), self._save_context)
         self._load()
@@ -114,6 +118,7 @@ class AiPage(Adw.PreferencesPage):
         self.reading_wpm.set_value(settings["reading_wpm"])
         self.reading_wpm.set_sensitive(settings["voice_follow_enabled"])
         self.context.get_buffer().set_text(settings["interview_context"])
+        self._refresh_context_file()
         self._loading = False
 
     def _keys(self):
@@ -163,6 +168,29 @@ class AiPage(Adw.PreferencesPage):
             self.host.toast(tr("Interview context is limited to {count} characters.").format(count=MAX_CONTEXT))
         elif self._save_setting("interview_context", context):
             self.host.toast(tr("Interview context saved."))
+
+    def _choose_context_file(self):
+        choose_file(self.host, self._settings["context_file"], self._set_context_file,
+                    tr("Choose a Context File"), ("*.md", "*.txt"))
+
+    def _set_context_file(self, path):
+        if self._save_setting("context_file", path):
+            self._refresh_context_file()
+
+    def _refresh_context_file(self):
+        path = self._settings["context_file"]
+        self.clear_context_file.set_sensitive(path is not None)
+        self.context_file_row.set_tooltip_text(path)
+        if path is None:
+            subtitle = tr("No file selected")
+        else:
+            try:
+                count = len(read_context_file(path))
+            except ValueError as error:
+                subtitle = f"{path}\n{error}"
+            else:
+                subtitle = tr("{path} · {count} characters loaded").format(path=path, count=count)
+        self.context_file_row.set_subtitle(subtitle)
 
     def _test_connection(self):
         if self._testing:

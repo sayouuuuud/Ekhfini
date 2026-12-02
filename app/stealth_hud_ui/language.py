@@ -74,6 +74,18 @@ Reading Speed (WPM)|سرعة القراءة (كلمة في الدقيقة)
 Requires Listen to My Mic for Context.|يتطلّب تفعيل الاستماع إلى المايك لإضافة كلامك إلى السياق.
 Interview Context (Role / Resume Notes)|سياق المقابلة (الوظيفة أو ملاحظات السيرة الذاتية)
 Interview Context|سياق المقابلة
+Context File (.md / .txt)|ملف السياق (.md / .txt)
+Choose File…|اختر ملفًا…
+Choose a Context File|اختر ملف سياق
+Supported Files|الملفات المدعومة
+All Files|كل الملفات
+Clear|مسح
+No file selected|لم يتم اختيار ملف
+{path} · {count} characters loaded|{path} · تم تحميل {count} حرفًا
+Could not read the selected context file.|تعذّرت قراءة ملف السياق المحدّد.
+The selected context file was not found.|ملف السياق المحدّد غير موجود.
+The selected context file exceeds 512 KiB.|حجم ملف السياق المحدّد أكبر من 512 كيبيبايت.
+The selected context file must be UTF-8 text.|لازم يكون ملف السياق المحدّد نصًا بترميز UTF-8.
 Role and Resume Notes|الوظيفة وملاحظات السيرة الذاتية
 Save Context|احفظ السياق
 Could not load AI Companion settings.|تعذّر تحميل إعدادات المساعد.

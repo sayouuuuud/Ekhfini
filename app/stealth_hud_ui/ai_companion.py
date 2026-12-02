@@ -10,11 +10,26 @@ from gi.repository import GLib
 
 from .ai_audio import FRAME_BYTES, FRAME_MS, PipeWireVadListener, pcm_rms, resolve_capture_targets
 from .ai_clients import AiError, GeminiStreamClient, GroqSttClient
+from .ai_secrets import MAX_CONTEXT, read_context_file
 from .language import tr
 from .voice_scroll import VoiceFollowScroller
 
 MAX_TRANSCRIPT_CHARS = 2000
 MAX_HUD_CHARS = 32768
+
+
+def _interview_context(settings):
+    inline = settings["interview_context"]
+    path = settings.get("context_file")
+    document = read_context_file(path) if path else ""
+    if not document or not inline:
+        return document or inline
+
+    # Leave room for both sources even when either one fills the entire budget.
+    inline_reserve = min(len(inline), MAX_CONTEXT // 2)
+    document = document[:MAX_CONTEXT - inline_reserve - 2].rstrip()
+    inline = inline[:MAX_CONTEXT - len(document) - 2].rstrip()
+    return "\n\n".join(part for part in (document, inline) if part)
 
 
 def build_system_prompt(budget, interview_context):
@@ -161,6 +176,12 @@ class AiCompanionService:
         if not all(keys.values()):
             self.on_status_change(tr("Save both API keys before starting."))
             return
+        if path := settings.get("context_file"):
+            try:
+                read_context_file(path)
+            except ValueError as error:
+                self.on_status_change(str(error))
+                return
         self._history = deque(maxlen=settings["max_history_turns"])
         self.on_transcript_update([])
         self._session = session = _Session(settings, keys)
@@ -365,9 +386,19 @@ class AiCompanionService:
 
     def _request_answer(self, session):
         self._cancel_answer()
+        try:
+            settings = self.store.load_settings()
+        except (OSError, ValueError):
+            self.on_status_change(tr("Could not load AI Companion settings."))
+            return
+        try:
+            context = _interview_context(settings)
+        except ValueError as error:
+            self.on_status_change(str(error))
+            return
         # This stream ID keeps Shell on the spoken line as new chunks arrive.
         prefix = "ai-follow" if session.voice_follow else "ai"
-        answer = _Answer(build_system_prompt(self.budget, session.settings["interview_context"]),
+        answer = _Answer(build_system_prompt(self.budget, context),
                          gemini_contents(self._history), f"{prefix}-{uuid.uuid4().hex[:10]}")
         self._answer = answer
         self.on_status_change(tr("Streaming Answer…"))
