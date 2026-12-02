@@ -17,5 +17,11 @@ else
     ln -s -- "$app_dir/bin/stealth-hud" "$local_bin/stealth-hud"
 fi
 install -Dm644 "$root/data/io.local.StealthHUD.desktop" "$data_home/applications/io.local.StealthHUD.desktop"
-install -Dm644 "$root/data/io.local.StealthHUD.svg" "$data_home/icons/hicolor/scalable/apps/io.local.StealthHUD.svg"
-echo "Stealth HUD is available in the GNOME app launcher."
+rm -f -- "$data_home/icons/hicolor/scalable/apps/io.local.StealthHUD.svg"
+for size in 128x128 256x256 512x512; do
+    install -Dm644 "$root/data/icons/$size/io.local.StealthHUD.png" \
+        "$data_home/icons/hicolor/$size/apps/io.local.StealthHUD.png"
+done
+gtk-update-icon-cache -f -t "$data_home/icons/hicolor" 2>/dev/null || true
+update-desktop-database "$data_home/applications" 2>/dev/null || true
+echo "Ekhfini is available in the GNOME app launcher."

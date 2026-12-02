@@ -99,8 +99,13 @@
     "teleprompter": {
       "type": "object",
       "properties": {
+        "show_on_login": {
+          "type": "boolean",
+          "default": false
+        },
         "visible": {
-          "type": "boolean"
+          "type": "boolean",
+          "deprecated": true
         },
         "width_px": {
           "type": "integer",

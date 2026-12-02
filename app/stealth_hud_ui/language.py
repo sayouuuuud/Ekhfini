@@ -93,6 +93,7 @@ Locked (Self)|مقفلة (التطبيق نفسه)
 Rule: {name}|القاعدة: {name}
 Live Controls|عناصر التحكم المباشر
 Show Camera Teleprompter|إظهار شريط التلقين عند الكاميرا
+Show on Login|إظهار تلقائيًا عند تسجيل الدخول
 Viewport Budget|سعة مساحة العرض
 Waiting for viewport data|في انتظار بيانات مساحة العرض
 Viewport capacity is unavailable|سعة مساحة العرض غير متاحة
@@ -229,6 +230,13 @@ Unpin|فك التثبيت
 That window could not be pinned.|تعذّر تثبيت النافذة.
 Recording mix needs to be turned off and on again|مزيج التسجيل محتاج إيقاف وتشغيل تاني
 Recording mix is off|مزيج التسجيل متوقف
+Recording in use by: {apps}|يتم التسجيل حاليًا بواسطة: {apps}
+Audio Status Notice|ملاحظة حالة الصوت
+An older recording mix is active. Turn it off and on when no recording is running to upgrade.|يوجد مزيج تسجيل قديم قيد التشغيل. أوقفه ثم شغّله عند عدم وجود تسجيل للترقية.
+Your playback device changed. Turn the recording input off and on to follow the new output.|تغيّر جهاز التشغيل. أوقف مدخل التسجيل ثم شغّله ليتبع جهاز الإخراج الجديد.
+Your physical microphone is at {pct}% in Sound Settings, so speech may sound quieter than system audio.|مستوى الميكروفون الفعلي في إعدادات الصوت هو {pct}%، لذلك قد يبدو صوتك أهدأ من صوت الجهاز.
+Stop Recording Input?|إيقاف مدخل التسجيل؟
+The following app is currently recording from this input: {apps}. Turning it off may interrupt the recording.|التطبيق التالي يسجّل حاليًا من هذا المدخل: {apps}. قد يؤدي إيقافه إلى مقاطعة التسجيل.
 pactl is missing. Install pulseaudio-utils.|أداة pactl مش موجودة. ثبّت حزمة pulseaudio-utils.
 Select a microphone in Sound Settings before enabling the mix.|اختار مايك من إعدادات الصوت قبل تشغيل المزيج.
 Select a playback device in Sound Settings before enabling the mix.|اختار جهاز تشغيل من إعدادات الصوت قبل تشغيل المزيج.

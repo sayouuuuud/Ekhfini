@@ -13,7 +13,6 @@ export class FloatingControls {
         this._root = new St.BoxLayout({name: 'stealth-hud-floating-controls',
             style_class: 'stealth-hud-floating-controls', text_direction: Clutter.TextDirection.LTR,
             y_align: Clutter.ActorAlign.CENTER, visible: false});
-        this._root.set_exclude_from_screencast(true);
 
         this._menu = new St.BoxLayout({name: 'stealth-hud-floating-menu',
             orientation: Clutter.Orientation.VERTICAL, style_class: 'stealth-hud-quick-menu',
@@ -82,31 +81,34 @@ export class FloatingControls {
         if (!hidden.length) {
             this._menu.add_child(new St.Label({style_class: 'stealth-hud-quick-empty',
                 text: this._text('No hidden windows', 'مفيش نوافذ مخفية')}));
-            return;
-        }
-        const scroll = new St.ScrollView({style_class: 'stealth-hud-quick-scroll',
-            hscrollbar_policy: St.PolicyType.NEVER, vscrollbar_policy: St.PolicyType.AUTOMATIC});
-        const list = new St.BoxLayout({orientation: Clutter.Orientation.VERTICAL});
-        scroll.set_child(list);
-        this._menu.add_child(scroll);
-        for (const window of hidden) {
-            const row = new St.BoxLayout();
-            list.add_child(row);
-            this._action(row, `stealth-hud-quick-window-${window.id}`,
-                window.title || window.app_id || this._text('Untitled window', 'نافذة بدون عنوان'),
-                () => this._controller.activateHiddenWindow(window.id));
-            if (window.can_pin) {
-                const name = window.is_pinned ? this._text('Unpin', 'فك التثبيت') : this._text('Pin', 'تثبيت');
-                const pin = new St.Button({name: `stealth-hud-quick-pin-${window.id}`, label: name,
-                    style_class: 'stealth-hud-quick-action', can_focus: true});
-                pin.connect('clicked', () => {
-                    if (this._controller.setWindowPinned(window.id, !window.is_pinned) && !window.is_pinned)
-                        this._controller.activateHiddenWindow(window.id);
-                    this.close();
-                });
-                row.add_child(pin);
+        } else {
+            const scroll = new St.ScrollView({style_class: 'stealth-hud-quick-scroll',
+                hscrollbar_policy: St.PolicyType.NEVER, vscrollbar_policy: St.PolicyType.AUTOMATIC});
+            const list = new St.BoxLayout({orientation: Clutter.Orientation.VERTICAL});
+            scroll.set_child(list);
+            this._menu.add_child(scroll);
+            for (const window of hidden) {
+                const row = new St.BoxLayout();
+                list.add_child(row);
+                this._action(row, `stealth-hud-quick-window-${window.id}`,
+                    window.title || window.app_id || this._text('Untitled window', 'نافذة بدون عنوان'),
+                    () => this._controller.activateHiddenWindow(window.id));
+                if (window.can_pin) {
+                    const name = window.is_pinned ? this._text('Unpin', 'فك التثبيت') : this._text('Pin', 'تثبيت');
+                    const pin = new St.Button({name: `stealth-hud-quick-pin-${window.id}`, label: name,
+                        style_class: 'stealth-hud-quick-action', can_focus: true});
+                    pin.connect('clicked', () => {
+                        if (this._controller.setWindowPinned(window.id, !window.is_pinned) && !window.is_pinned)
+                            this._controller.activateHiddenWindow(window.id);
+                        this.close();
+                    });
+                    row.add_child(pin);
+                }
             }
         }
+        this._action(this._menu, 'stealth-hud-quick-quit',
+            this._text('Quit Ekhfini', 'إغلاق Ekhfini'),
+            () => this._controller.quitApp());
     }
 
     _action(container, name, text, activate, sensitive = true) {
@@ -144,15 +146,19 @@ export class FloatingControls {
 
     update(enabled = this._enabled) {
         this._enabled = enabled;
-        const visible = !!enabled && Main.sessionMode.hasWindows && !Main.overview.visible;
-        this._root.visible = visible;
+        const visible = !!enabled && !this._controller.isFloatingHidden?.() &&
+            Main.sessionMode.hasWindows && !Main.overview.visible;
         if (!visible) {
+            this._root.visible = false;
+            this._root.set_exclude_from_screencast?.(false);
             this.close();
             return;
         }
+        this._root.set_exclude_from_screencast?.(true);
+        this._root.visible = true;
         const frozen = this._controller.isCursorFrozenManually();
         this._icon.icon_name = frozen ? 'changes-prevent-symbolic' : 'preferences-system-symbolic';
-        this._button.set_accessible_name(this._text('Stealth HUD quick controls', 'اختصارات Stealth HUD'));
+        this._button.set_accessible_name(this._text('Ekhfini quick controls', 'اختصارات Ekhfini'));
         if (frozen)
             this._button.add_style_class_name('frozen');
         else
@@ -173,6 +179,8 @@ export class FloatingControls {
     destroy() {
         for (const [object, signal] of this._signals)
             object.disconnect(signal);
+        this._root.visible = false;
+        this._root.set_exclude_from_screencast?.(false);
         Main.layoutManager.removeChrome(this._root);
         this._root.destroy();
     }

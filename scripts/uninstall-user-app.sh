@@ -7,7 +7,12 @@ if [[ $(readlink -- "$launcher" || true) == "$app_dir/bin/stealth-hud" ]]; then
     rm -- "$launcher"
 fi
 rm -f -- "$data_home/applications/io.local.StealthHUD.desktop" \
-    "$data_home/icons/hicolor/scalable/apps/io.local.StealthHUD.svg"
+    "$data_home/icons/hicolor/scalable/apps/io.local.StealthHUD.svg" \
+    "$data_home/icons/hicolor/128x128/apps/io.local.StealthHUD.png" \
+    "$data_home/icons/hicolor/256x256/apps/io.local.StealthHUD.png" \
+    "$data_home/icons/hicolor/512x512/apps/io.local.StealthHUD.png"
+gtk-update-icon-cache -f -t "$data_home/icons/hicolor" 2>/dev/null || true
+update-desktop-database "$data_home/applications" 2>/dev/null || true
 rm -f -- "$app_dir/bin/stealth-hud" "$app_dir"/app/stealth_hud_ui/*.py \
     "$app_dir"/contracts/config.{example,schema}.json
 if [[ -d "$app_dir/app/stealth_hud_ui/__pycache__" ]]; then

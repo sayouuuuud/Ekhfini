@@ -56,6 +56,9 @@
     <method name="GetViewportBudget">
       <arg name="json_budget" type="s" direction="out"/>
     </method>
+    <method name="QuitApp">
+      <arg name="ok" type="b" direction="out"/>
+    </method>
     <method name="CaptureSilent">
       <arg name="mode" type="s" direction="in"/>
       <arg name="exclude_stealth" type="b" direction="in"/>

@@ -28,6 +28,7 @@ class TeleprompterPage(Adw.PreferencesPage):
         self.restored_notes = []
         live = group(self, tr("Live Controls"))
         self.visible_row = toggle(live, tr("Show Camera Teleprompter"), self._visibility)
+        self.show_on_login_row = toggle(live, tr("Show on Login"), self._show_on_login)
         self.budget_row = Adw.ActionRow(title=tr("Viewport Budget"), subtitle=tr("Waiting for viewport data"))
         live.add(self.budget_row)
         navigation = Adw.ActionRow(title=tr("Notes and Stream Navigation"))
@@ -83,7 +84,7 @@ class TeleprompterPage(Adw.PreferencesPage):
     def load(self, config):
         self.loading = True
         settings = config["teleprompter"]
-        self.visible_row.set_active(settings["visible"])
+        self.show_on_login_row.set_active(settings.get("show_on_login", False))
         self.alignment.set_selected(ALIGNMENTS.index(settings["alignment"]))
         self.percent_mode.set_active(settings["width_percent"] is not None)
         for row, value in [(self.width_px, settings["width_px"]), (self.width_percent, settings["width_percent"] or 50),
@@ -129,8 +130,12 @@ class TeleprompterPage(Adw.PreferencesPage):
         if self.loading:
             return
         self.flush()
-        self.host.save({"teleprompter": {"visible": value}}, after=lambda:
-            self.host.action("SetTeleprompterVisible", "(b)", (value,)))
+        self.host.action("SetTeleprompterVisible", "(b)", (value,))
+
+    def _show_on_login(self, value):
+        if not self.loading:
+            self.flush()
+            self.host.save({"teleprompter": {"show_on_login": value}})
 
     def _alignment(self, index):
         self._width_sensitivity()

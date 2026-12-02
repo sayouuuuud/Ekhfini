@@ -38,7 +38,7 @@
     }
   },
   "teleprompter": {
-    "visible": false,
+    "show_on_login": false,
     "width_px": 680,
     "width_percent": null,
     "height_px": 120,

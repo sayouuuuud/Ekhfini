@@ -129,6 +129,7 @@ class ConfigStore:
         if any(name not in updated["profiles"] for name in BUILTINS):
             raise ConfigError(tr("Built-in profiles cannot be removed."))
         updated = normalize(updated)
+        updated["teleprompter"].pop("visible", None)
         _check_locked(previous, updated)
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         fd, temporary = tempfile.mkstemp(prefix=".config-", dir=self.directory)

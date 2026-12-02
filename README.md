@@ -1,4 +1,4 @@
-<p align="center"><img src="data/io.local.StealthHUD.svg" alt="Ekhfini logo" width="128"></p>
+<p align="center"><img src="data/icons/256x256/io.local.StealthHUD.png" alt="Ekhfini logo" width="128"></p>
 
 <h1 align="center">Ekhfini · Stealth HUD</h1>
 

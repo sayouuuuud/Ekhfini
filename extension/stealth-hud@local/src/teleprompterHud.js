@@ -51,6 +51,7 @@ export class TeleprompterHud {
         this._freeze = freeze;
         this._changed = changed;
         this._layout = normalizeLayout({});
+        this._visible = false;
         this._index = 0;
         this._line = 0;
         this._cards = [];
@@ -96,10 +97,12 @@ export class TeleprompterHud {
         this._sessionId = Main.sessionMode.connect('updated', () => this._render());
     }
 
-    setConfig(layout, cards, directory) {
+    setConfig(layout, cards, directory, {initial = false} = {}) {
         this._configuredCards = cards;
         this._directory = directory;
         this._layout = layout;
+        if (initial)
+            this._visible = Boolean(layout.show_on_login);
         this._loadCards();
         this._selectConfiguredIndex();
         if (this._mode === 'notes')
@@ -131,7 +134,7 @@ export class TeleprompterHud {
     }
 
     get visible() {
-        return this._layout.visible;
+        return this._visible;
     }
 
     get budget() {
@@ -141,6 +144,8 @@ export class TeleprompterHud {
     setLayout(value, debounce = false) {
         const previousDir = this._layout.notes_dir;
         this._layout = normalizeLayout(value, this._layout);
+        if (Object.hasOwn(value, 'visible'))
+            this._visible = this._layout.visible;
         const directoryChanged = this._layout.notes_dir !== previousDir;
         if (directoryChanged)
             this._loadCards();
@@ -258,7 +263,7 @@ export class TeleprompterHud {
     }
 
     _syncVisibility() {
-        const visible = this._layout.visible && !!Main.layoutManager.primaryMonitor &&
+        const visible = this._visible && !!Main.layoutManager.primaryMonitor &&
             !Main.sessionMode.isLocked && !Main.sessionMode.isGreeter;
         if (!visible) {
             this.cancelResize();

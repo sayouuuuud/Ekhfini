@@ -18,7 +18,7 @@ from .windows_page import WindowsPage
 
 class MainWindow(Adw.ApplicationWindow):
     def __init__(self, application):
-        super().__init__(application=application, title="Stealth HUD", default_width=920, default_height=640)
+        super().__init__(application=application, title="Ekhfini", default_width=920, default_height=640)
         self.store = ConfigStore()
         self.config = DEFAULTS
         self.status = {}
@@ -66,7 +66,7 @@ class MainWindow(Adw.ApplicationWindow):
 
     def _build_sidebar(self):
         toolbar = Adw.ToolbarView()
-        header = Adw.HeaderBar(title_widget=Adw.WindowTitle(title="Stealth HUD"))
+        header = Adw.HeaderBar(title_widget=Adw.WindowTitle(title="Ekhfini"))
         menu = Gio.Menu()
         for label, identifier in [(tr("Reload Config"), "reload"), (tr("Panic: Interview Mode"), "panic"),
                                   (tr("Live Share Preview"), "preview"), (tr("About Stealth HUD"), "about")]:
@@ -102,7 +102,7 @@ class MainWindow(Adw.ApplicationWindow):
         footer.append(self.quick_profile)
         sidebar.append(footer)
         toolbar.set_content(sidebar)
-        self.split.set_sidebar(Adw.NavigationPage(title="Stealth HUD", child=toolbar))
+        self.split.set_sidebar(Adw.NavigationPage(title="Ekhfini", child=toolbar))
         self.navigation.connect("row-activated", self._activate_page)
 
     def _build_content(self):
@@ -175,6 +175,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.windows.profile.set_sensitive(connected)
         patched = connected and self.status.get("mutter_patch_active", False)
         self.lookup_action("panic").set_enabled(patched)
+        self.teleprompter.visible_row.set_sensitive(patched)
         self.teleprompter.return_button.set_sensitive(patched)
 
     def _banner_action(self, *_):
@@ -415,7 +416,7 @@ class MainWindow(Adw.ApplicationWindow):
             preview.start()
 
     def about(self):
-        dialog = Adw.AboutDialog(application_name="Stealth HUD",
+        dialog = Adw.AboutDialog(application_name="Ekhfini",
                                  application_icon="io.local.StealthHUD", version="4.0",
                                  developer_name="Stealth HUD", comments=tr("Controls for the Stealth HUD GNOME extension."))
         dialog.present(self)

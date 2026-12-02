@@ -1,3 +1,4 @@
+import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
@@ -27,6 +28,7 @@ export default class StealthHud extends Extension {
         this._running = true;
         this._pending = 0;
         this._panic = false;
+        this._floatingHidden = false;
         this._hudConfig = null;
         this._manualCursorRelease = null;
         this._cursorShortcut = false;
@@ -90,7 +92,7 @@ export default class StealthHud extends Extension {
         if (this._screenshot)
             this._screenshotShield = new NativeScreenshotShield(
                 () => this._share.active, this._cursorFreeze);
-        this._applyConfig();
+        this._applyConfig(true);
         this._cloaker.start();
         this._share.start();
         this._dbus = new DbusService(this.path, this);
@@ -116,13 +118,15 @@ export default class StealthHud extends Extension {
         }
     }
 
-    _applyConfig() {
+    _applyConfig(initial = false) {
         this._config = this._store.current;
+        if (this._config.show_floating_controls)
+            this._floatingHidden = false;
         this._border?.setConfig(this._config.local_border);
         this._cloaker.setConfig(this._config);
         const hudConfig = JSON.stringify([this._config.teleprompter, this._config.notes]);
         if (this._hud && hudConfig !== this._hudConfig) {
-            this._hud.setConfig(this._config.teleprompter, this._config.notes, this._store.directory);
+            this._hud.setConfig(this._config.teleprompter, this._config.notes, this._store.directory, {initial});
             this._hudConfig = hudConfig;
         }
 
@@ -227,6 +231,43 @@ export default class StealthHud extends Extension {
 
     isHudVisible() {
         return this._hud?.visible ?? false;
+    }
+
+    isFloatingHidden() {
+        return this._floatingHidden;
+    }
+
+    quitApp() {
+        this._floatingHidden = true;
+        this._floating?.update(false);
+        Gio.DBus.session.call(
+            'io.local.StealthHUD',
+            '/io/local/StealthHUD',
+            'org.gtk.Actions',
+            'Activate',
+            new GLib.Variant('(sava{sv})', ['quit', [], {}]),
+            null,
+            Gio.DBusCallFlags.NO_AUTO_START,
+            3000,
+            null,
+            (connection, result) => {
+                try {
+                    connection.call_finish(result);
+                } catch {
+                    this._closeAppWindows();
+                }
+            });
+        this._queueUi();
+        return true;
+    }
+
+    _closeAppWindows() {
+        const now = global.get_current_time();
+        for (const window of this._cloaker?.userWindows() ?? []) {
+            if (window.get_gtk_application_id?.() === 'io.local.StealthHUD' ||
+                window.get_wm_class?.() === 'io.local.StealthHUD')
+                window.delete(now);
+        }
     }
 
     toggleHud() {
@@ -394,6 +435,7 @@ export default class StealthHud extends Extension {
         this._dbus = this._share = this._dnd = this._indicator = null;
         this._preview = this._border = this._decorations = null;
         this._dock = this._floating = this._cursorFreeze = null;
+        this._floatingHidden = false;
         this._sessionSignal = 0;
         this._cloaker = this._store = this._config = null;
         this._overviewSignals = this._keybindings = [];

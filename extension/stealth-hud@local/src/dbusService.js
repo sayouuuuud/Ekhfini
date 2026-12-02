@@ -27,6 +27,7 @@ export class DbusService {
             AppendStreamChunk: (...args) => controller.appendStreamChunk(...args),
             NavigateTeleprompter: action => controller.navigateTeleprompter(action),
             GetViewportBudget: () => JSON.stringify(controller.getViewportBudget()),
+            QuitApp: () => controller.quitApp(),
             async CaptureSilentAsync(args, invocation) {
                 const path = await controller.captureSilent(...args);
                 invocation.return_value(new GLib.Variant('(s)', [path]));
