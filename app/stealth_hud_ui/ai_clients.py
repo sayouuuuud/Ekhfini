@@ -121,7 +121,7 @@ class GeminiStreamClient(_Provider):
         return f"{GEMINI_MODELS}/{model}"
 
     def stream_answer(self, system_prompt, contents, model="gemini-2.5-flash", cancel_event=None,
-                      image_png_bytes=None):
+                      image_png_bytes=None, max_tokens=450):
         if cancel_event is not None and cancel_event.is_set():
             return
         url = f"{self._model_url(model)}:streamGenerateContent"
@@ -135,7 +135,7 @@ class GeminiStreamClient(_Provider):
         payload = {
             "system_instruction": {"parts": [{"text": system_prompt}]},
             "contents": contents,
-            "generationConfig": {"temperature": 0.4, "maxOutputTokens": 450},
+            "generationConfig": {"temperature": 0.4, "maxOutputTokens": max_tokens},
         }
         try:
             with self._client.stream("POST", url, params={"alt": "sse"}, json=payload) as response:
@@ -189,13 +189,13 @@ class GroqChatClient(_Provider):
     def _headers(self, key):
         return {"Authorization": f"Bearer {key}"}
 
-    def stream_answer(self, messages, model="openai/gpt-oss-20b", cancel_event=None):
+    def stream_answer(self, messages, model="openai/gpt-oss-20b", cancel_event=None, max_tokens=450):
         if not valid_groq_chat_model(model):
             raise AiError(tr("Enter a valid Groq model ID."))
         if cancel_event is not None and cancel_event.is_set():
             return
         payload = {"model": model, "messages": messages, "temperature": 0.4,
-                   "max_tokens": 450, "stream": True}
+                   "max_tokens": max_tokens, "stream": True}
         try:
             with self._client.stream("POST", f"{GROQ_API}/chat/completions", json=payload) as response:
                 self._check(response)

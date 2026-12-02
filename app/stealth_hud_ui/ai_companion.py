@@ -105,9 +105,21 @@ def build_system_prompt(budget, interview_context, style="concise"):
         "and do not invent personal experience."
     )
     directives = {
-        "concise": "Start with one direct sentence, then give two or three short bullet points starting with '- '. Keep it scannable and easy to speak aloud.",
-        "star": "Structure the answer in four short spoken blocks: Situation, Task, Action, and Result. Ground every claim strictly in the candidate's provided context.",
-        "technical": "Give a direct answer first, then briefly explain the architecture, trade-offs, and one concrete example or complexity detail in short spoken lines.",
+        "concise": (
+            "Match answer length strictly to the question. For simple or factual questions, "
+            "answer in ONE short spoken sentence (under 15 words). For normal interview questions, "
+            "answer in at most TWO short spoken sentences (under 35 words total). Never pad, "
+            "never repeat the question, and never add bullet lists unless explicitly asked."
+        ),
+        "star": (
+            "Structure the answer in at most four ultra-short spoken sentences covering Situation, "
+            "Task, Action, and Result (under 65 words total), or one to two short sentences if not "
+            "behavioral. Ground every claim strictly in the candidate's provided context."
+        ),
+        "technical": (
+            "Give a direct answer first, then briefly explain the key architecture or trade-off "
+            "in two to three short spoken sentences (under 55 words total)."
+        ),
     }
     prompt += " " + directives[style]
     if interview_context:
@@ -203,6 +215,12 @@ class _Session:
     rebind_running: bool = False
     rebind_pending: bool = False
     failed_listeners: dict = field(default_factory=dict)
+
+
+def _answer_max_tokens(answer):
+    if answer.image_png is not None:
+        return 380
+    return 140 if answer.style == "concise" else 240
 
 
 def _jobs(tasks, stopped):
@@ -802,6 +820,7 @@ class AiCompanionService:
         if answer.groq_fallback_enabled and answer.image_png is None:
             providers.append(("groq", answer.groq_chat_model))
         published_any = False
+        max_tokens = _answer_max_tokens(answer)
         for index, (provider, model) in enumerate(providers):
             if answer.cancelled.is_set() or session.stopped.is_set():
                 return
@@ -812,14 +831,16 @@ class AiCompanionService:
             try:
                 if provider == "groq":
                     with GroqChatClient(session.keys["groq_api_key"]) as groq:
-                        stream = groq.stream_answer(groq_messages(answer.prompt, answer.history_snapshot), model, answer.cancelled)
+                        stream = groq.stream_answer(groq_messages(answer.prompt, answer.history_snapshot), model,
+                                                    answer.cancelled, max_tokens=max_tokens)
                         published_any = self._consume_answer(session, answer, stream, published_any, pending, remaining, last_sent)
                 else:
                     if answer.image_png is None:
-                        stream = gemini.stream_answer(answer.prompt, answer.contents, model, answer.cancelled)
+                        stream = gemini.stream_answer(answer.prompt, answer.contents, model, answer.cancelled,
+                                                      max_tokens=max_tokens)
                     else:
                         stream = gemini.stream_answer(answer.prompt, answer.contents, model, answer.cancelled,
-                                                      image_png_bytes=answer.image_png)
+                                                      image_png_bytes=answer.image_png, max_tokens=max_tokens)
                     published_any = self._consume_answer(session, answer, stream, published_any, pending, remaining, last_sent)
                 return
             except AiError as error:

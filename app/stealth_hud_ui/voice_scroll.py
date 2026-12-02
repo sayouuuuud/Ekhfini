@@ -1,11 +1,14 @@
 """Advance the teleprompter using adaptive speech detection and word progress."""
+from collections import deque
 import textwrap
 
 FIRST_LINE_GRACE = 0.35
 MIN_LINE_SECONDS = 0.9
-DEFAULT_NOISE_FLOOR = 0.002
-MIN_SPEECH_RMS = 0.0035
-SPEECH_FLOOR_RATIO = 2.2
+SEED_FRAMES = 5
+MIN_SPEECH_RMS = 0.0085
+FLOOR_RATIO = 1.85
+FLOOR_MARGIN = 0.0025
+ONSET_FRAMES = 2
 HANGOVER_FRAMES = 3
 
 
@@ -25,7 +28,8 @@ class VoiceFollowScroller:
         self._word_counts = ()
         self._last_top = 0
         self._words_on_line = None
-        self._noise_floor = DEFAULT_NOISE_FLOOR
+        self._recent_rms = deque(maxlen=30)
+        self._onset_count = 0
         self._hangover_frames = 0
         self._awaiting_top_line = None
         self._last_read_words = 0
@@ -73,16 +77,27 @@ class VoiceFollowScroller:
         self._words_on_line = self._word_counts[self.line_index]
 
     def _is_speaking(self, rms):
-        if rms >= max(MIN_SPEECH_RMS, self._noise_floor * SPEECH_FLOOR_RATIO):
-            self._hangover_frames = HANGOVER_FRAMES
-            return True
+        if len(self._recent_rms) < SEED_FRAMES:
+            self._recent_rms.append(rms)
+            return False
+
+        sorted_rms = sorted(self._recent_rms)
+        ambient_floor = sorted_rms[max(0, len(sorted_rms) // 5)]
+        threshold = max(MIN_SPEECH_RMS, ambient_floor * FLOOR_RATIO + FLOOR_MARGIN)
+        self._recent_rms.append(rms)
+
+        if rms >= threshold:
+            self._onset_count += 1
+            if self._onset_count >= ONSET_FRAMES:
+                self._hangover_frames = HANGOVER_FRAMES
+                return True
+            return self._hangover_frames > 0
+
         if self._hangover_frames > 0:
             self._hangover_frames -= 1
             return True
-        if rms < self._noise_floor:
-            self._noise_floor = 0.85 * self._noise_floor + 0.15 * rms
-        else:
-            self._noise_floor = 0.97 * self._noise_floor + 0.03 * rms
+
+        self._onset_count = 0
         return False
 
     def on_frame_rms(self, rms, _voiced=None):
