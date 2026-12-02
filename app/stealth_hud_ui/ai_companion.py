@@ -2,13 +2,13 @@
 from collections import deque
 from dataclasses import dataclass, field
 from queue import Empty, Full, Queue
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from time import monotonic
 import uuid
 
 from gi.repository import GLib
 
-from .ai_audio import FRAME_BYTES, FRAME_MS, PipeWireVadListener, pcm_rms, resolve_capture_targets
+from .ai_audio import FRAME_BYTES, FRAME_MS, PipeWireDeviceWatcher, PipeWireVadListener, pcm_rms, resolve_capture_targets
 from .ai_clients import AiError, GeminiStreamClient, GroqChatClient, GroqSttClient
 from .ai_secrets import ANSWER_STYLES, MAX_CONTEXT, read_context_file
 from .language import tr
@@ -139,6 +139,12 @@ class _Session:
     mic_voiced: bool = False
     mic_speech_run: int = 0
     voice_scroll_pending: bool = False
+    targets: dict = field(default_factory=dict)
+    watcher: PipeWireDeviceWatcher | None = None
+    rebind_lock: Lock = field(default_factory=Lock)
+    rebind_running: bool = False
+    rebind_pending: bool = False
+    failed_listeners: dict = field(default_factory=dict)
 
 
 def _jobs(tasks, stopped):
@@ -232,6 +238,8 @@ class AiCompanionService:
         self._session = None
         session.stopped.set()
         self._cancel_answer()
+        if session.watcher:
+            session.watcher.stop()
         for listener in session.listeners.values():
             listener.stop()
         self.on_status_change(tr("Idle"))
@@ -297,25 +305,123 @@ class AiCompanionService:
                 self._post(session, self._heard, generation, speaker, text[:MAX_TRANSCRIPT_CHARS], None)
 
     def _open_capture(self, session, playback, microphone):
-        threshold, silence = session.settings["vad_threshold"], session.settings["silence_ms"]
         try:
             for speaker, target in (("Interviewer", playback), ("Candidate", microphone)):
                 if not target:
                     continue
-                listener = PipeWireVadListener(
-                    target, vad_threshold=threshold, silence_ms=silence,
-                    on_utterance=lambda wav, role=speaker: self._enqueue_audio(session, role, wav),
-                    on_frame_rms=(lambda rms, voiced: self._mic_frame(session, rms, voiced))
-                    if speaker == "Candidate" and session.voice_follow else None,
-                    on_failure=lambda: self._post(session, self._fail,
-                                                  tr("The PipeWire recording stream ended.")),
-                )
+                listener = self._new_listener(session, speaker, target)
                 session.listeners[speaker] = listener
+                session.targets[speaker] = target
                 listener.start()
+            session.watcher = PipeWireDeviceWatcher(lambda: self._schedule_rebind(session))
+            session.watcher.start()
         except OSError:
             self._fail(session, tr("Could not start pw-record."))
             return
         self.on_status_change(tr("Listening…"))
+
+    def _new_listener(self, session, speaker, target):
+        listener = PipeWireVadListener(
+            target, vad_threshold=session.settings["vad_threshold"], silence_ms=session.settings["silence_ms"],
+            on_utterance=lambda wav: self._enqueue_audio(session, speaker, wav),
+            on_frame_rms=(lambda rms, voiced: self._mic_frame(session, rms, voiced))
+            if speaker == "Candidate" and session.voice_follow else None,
+            on_failure=lambda: self._schedule_rebind(session, speaker, listener),
+        )
+        return listener
+
+    def _schedule_rebind(self, session, failed_role=None, listener=None):
+        with session.rebind_lock:
+            if session.stopped.is_set():
+                return
+            if failed_role:
+                session.failed_listeners[failed_role] = listener
+            session.rebind_pending = True
+            if session.rebind_running:
+                return
+            session.rebind_running = True
+        Thread(target=self._rebind_worker, args=(session,), daemon=True).start()
+
+    def _rebind_worker(self, session):
+        attempts = 0
+        while not session.stopped.is_set():
+            with session.rebind_lock:
+                if not session.rebind_pending:
+                    session.rebind_running = False
+                    return
+                session.rebind_pending = False
+                failures = session.failed_listeners.copy()
+                session.failed_listeners.clear()
+            self._post(session, self._reconnecting)
+            try:
+                playback, microphone = resolve_capture_targets(session.settings["listen_user_mic"])
+                valid = bool(playback) and (not session.settings["listen_user_mic"] or bool(microphone))
+            except (OSError, ValueError, RuntimeError, KeyError):
+                valid = False
+            result = {}
+            completed = Event()
+            if valid:
+                def apply():
+                    try:
+                        if self._session is session and not session.stopped.is_set():
+                            result["ok"] = self._apply_rebind(session, playback, microphone, failures)
+                    finally:
+                        completed.set()
+                    return GLib.SOURCE_REMOVE
+
+                GLib.idle_add(apply)
+                while not completed.wait(0.1):
+                    if session.stopped.is_set():
+                        return
+            if result.get("ok"):
+                attempts = 0
+                continue
+            if not failures and not result:
+                continue
+            attempts += 1
+            if attempts >= 3:
+                self._post(session, self._fail, tr("The PipeWire recording stream ended."))
+                return
+            if session.stopped.wait(0.8):
+                return
+            with session.rebind_lock:
+                for role, listener in failures.items():
+                    session.failed_listeners.setdefault(role, listener)
+                session.rebind_pending = True
+
+    def _reconnecting(self, session):
+        if self._answer is None:
+            self.on_status_change(tr("Reconnecting audio…"))
+
+    def _apply_rebind(self, session, playback, microphone, failures):
+        swapped = False
+        for role, target in (("Interviewer", playback), ("Candidate", microphone)):
+            if not target:
+                continue
+            old = session.listeners.get(role)
+            failed = failures.get(role) is old and old is not None
+            if target == session.targets.get(role) and not failed and old and old.alive():
+                continue
+            if old:
+                old.stop()
+            listener = self._new_listener(session, role, target)
+            session.listeners[role] = listener
+            session.targets[role] = target
+            try:
+                listener.start()
+                if not listener.alive():
+                    raise OSError("pw-record exited")
+            except OSError:
+                listener.stop()
+                with session.rebind_lock:
+                    session.failed_listeners[role] = listener
+                return False
+            swapped = True
+        if swapped and self._answer is None:
+            self.on_status_change(tr("Audio device switched — Listening…"))
+        elif self._answer is None:
+            self.on_status_change(tr("Listening…"))
+        return True
 
     def _mic_frame(self, session, rms, voiced):
         # The capture thread records the latest VAD state. D-Bus stays on GLib's main thread.

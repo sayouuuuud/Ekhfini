@@ -5,7 +5,7 @@ import json
 import math
 import struct
 import subprocess
-from threading import Event, Lock, Thread
+from threading import Event, Lock, Thread, Timer
 import wave
 
 from .audio_mix import VIRTUAL_SOURCES, pulse, sources_info
@@ -139,6 +139,9 @@ class PipeWireVadListener:
             self._pre_roll.clear()
             self._finish(False)
 
+    def alive(self):
+        return self._process is not None and self._process.poll() is None
+
     def stop(self):
         self._stopped.set()
         process, self._process = self._process, None
@@ -153,3 +156,81 @@ class PipeWireVadListener:
                 process.wait()
         self._thread.join(timeout=1)
         self.clear()
+
+
+class PipeWireDeviceWatcher:
+    """Observe PulseAudio device changes, polling if the subscription ends."""
+
+    def __init__(self, on_change, debounce_s=0.4, poll_interval_s=2.0):
+        self.on_change = on_change
+        self.debounce_s = debounce_s
+        self.poll_interval_s = poll_interval_s
+        self._stopped = Event()
+        self._lock = Lock()
+        self._timer = None
+        self._process = None
+        self._thread = None
+
+    def start(self):
+        self._thread = Thread(target=self._watch, daemon=True)
+        self._thread.start()
+
+    def _watch(self):
+        try:
+            with self._lock:
+                if self._stopped.is_set():
+                    return
+                self._process = subprocess.Popen(["pactl", "subscribe"], stdout=subprocess.PIPE,
+                                                 stderr=subprocess.DEVNULL, text=True)
+                process = self._process
+            for line in process.stdout:
+                lower = line.lower()
+                if (any(name in lower for name in ("sink", "source", "server")) and
+                        any(event in lower for event in ("change", "new", "remove"))):
+                    self._debounce()
+                if self._stopped.is_set():
+                    break
+        except OSError:
+            pass
+        finally:
+            if self._process is not None:
+                self._process.wait()
+                self._process.stdout.close()
+        while not self._stopped.wait(self.poll_interval_s):
+            self.on_change()
+
+    def _debounce(self):
+        with self._lock:
+            if self._stopped.is_set():
+                return
+            if self._timer:
+                self._timer.cancel()
+            timer = Timer(self.debounce_s, self._fire)
+            timer.daemon = True
+            self._timer = timer
+            timer.start()
+
+    def _fire(self):
+        with self._lock:
+            if self._stopped.is_set():
+                return
+            self._timer = None
+        self.on_change()
+
+    def stop(self):
+        self._stopped.set()
+        with self._lock:
+            if self._timer:
+                self._timer.cancel()
+                self._timer = None
+            process = self._process
+            if process and process.poll() is None:
+                process.terminate()
+        if process:
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        if self._thread:
+            self._thread.join(timeout=2)
