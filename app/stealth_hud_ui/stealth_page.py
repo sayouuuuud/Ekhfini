@@ -16,6 +16,7 @@ SWITCHES = {
     "hide_from_overview_and_alttab": tr("Hide Excluded Windows from Overview & Alt+Tab"),
     "show_topbar_indicator": tr("Show Top Bar Indicator"),
     "show_floating_controls": tr("Show Floating Quick Controls"),
+    "start_in_standby": tr("Start Quiet on Login (Standby)"),
     "cloak_topbar_indicator": tr("Cloak Top Bar Indicator from Screen Share"),
 }
 CAPTURE = {

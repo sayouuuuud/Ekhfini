@@ -20,6 +20,7 @@ export function defaults() {
         hide_from_overview_and_alttab: true,
         show_topbar_indicator: true,
         show_floating_controls: true,
+        start_in_standby: false,
         cloak_topbar_indicator: true,
         local_border: {enabled: true, color: '#2ec27e', width_px: 2},
         teleprompter: normalizeLayout({}),

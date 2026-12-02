@@ -65,6 +65,10 @@ class AiPage(Adw.PreferencesPage):
                                 lambda value: self._save_setting("auto_show_hud", value))
         self.silence = spin(models, tr("Pause Detection (ms)"), 400, 2000, 50,
                             lambda value: self._save_setting("silence_ms", int(value)))
+        self.voice_follow = toggle(models, tr("Voice-Follow Auto-Scroll"), self._voice_follow_changed,
+                                   tr("Requires Listen to My Mic for Context."))
+        self.reading_wpm = spin(models, tr("Reading Speed (WPM)"), 90, 220, 1,
+                                lambda value: self._save_setting("reading_wpm", int(value)))
 
         context = group(self, tr("Interview Context (Role / Resume Notes)"))
         self.context = self._text_area(context, tr("Interview Context"), 100)
@@ -106,6 +110,9 @@ class AiPage(Adw.PreferencesPage):
         self.mic.set_active(settings["listen_user_mic"])
         self.auto_show.set_active(settings["auto_show_hud"])
         self.silence.set_value(settings["silence_ms"])
+        self.voice_follow.set_active(settings["voice_follow_enabled"])
+        self.reading_wpm.set_value(settings["reading_wpm"])
+        self.reading_wpm.set_sensitive(settings["voice_follow_enabled"])
         self.context.get_buffer().set_text(settings["interview_context"])
         self._loading = False
 
@@ -123,6 +130,10 @@ class AiPage(Adw.PreferencesPage):
     def _choose(self, key, options, index):
         if index < len(options):
             self._save_setting(key, options[index])
+
+    def _voice_follow_changed(self, enabled):
+        self.reading_wpm.set_sensitive(enabled)
+        self._save_setting("voice_follow_enabled", enabled)
 
     def _save_setting(self, key, value):
         if self._loading:

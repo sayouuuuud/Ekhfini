@@ -231,6 +231,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.windows_pending = self.windows_dirty = self.status_pending = False
         self.active_capture = False
         if connected:
+            self.bus.call("WakeSession")
             self.teleprompter.flush()
             self.refresh_config()
             self.refresh_status()

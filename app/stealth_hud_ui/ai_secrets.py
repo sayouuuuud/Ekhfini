@@ -14,6 +14,8 @@ DEFAULT_AI_SETTINGS = {
     "trigger_mode": "auto",
     "listen_user_mic": True,
     "auto_show_hud": True,
+    "voice_follow_enabled": True,
+    "reading_wpm": 145,
     "silence_ms": 750,
     "vad_threshold": 0.015,
     "max_history_turns": 12,
@@ -40,6 +42,9 @@ def _validate_settings(settings):
         and settings["trigger_mode"] in ("auto", "manual")
         and type(settings["listen_user_mic"]) is bool
         and type(settings["auto_show_hud"]) is bool
+        and type(settings["voice_follow_enabled"]) is bool
+        and type(settings["reading_wpm"]) is int
+        and 90 <= settings["reading_wpm"] <= 220
         and type(settings["silence_ms"]) is int
         and 400 <= settings["silence_ms"] <= 2000
         and type(settings["vad_threshold"]) in (int, float)

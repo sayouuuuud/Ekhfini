@@ -33,6 +33,10 @@
     "show_floating_controls": {
       "type": "boolean"
     },
+    "start_in_standby": {
+      "type": "boolean",
+      "default": false
+    },
     "cloak_topbar_indicator": {
       "type": "boolean"
     },

@@ -23,11 +23,36 @@ import {TeleprompterHud} from './src/teleprompterHud.js';
 import {TeleprompterKeys} from './src/teleprompterKeys.js';
 import {WindowDecorations} from './src/windowDecorations.js';
 
+class VoiceFollowHud extends TeleprompterHud {
+    get _voiceFollowActive() {
+        return this._stream?.id?.startsWith('ai-follow-') ?? false;
+    }
+
+    _render(follow = false, debounce = false) {
+        // Voice-follow answers advance by navigation, even while chunks are arriving.
+        super._render(follow && !this._voiceFollowActive, debounce);
+    }
+
+    _publishBudget(next, debounce) {
+        if (this._voiceFollowActive) {
+            const line = this._lines[this._line]?.trim() ?? '';
+            next = {...next, voice_follow: {
+                stream_id: this._stream.id,
+                top_line: this._line,
+                last_top_line: Math.max(0, this._lines.length - next.budget.max_visible_lines),
+                words_on_line: line ? line.split(/\s+/).length : 0,
+            }};
+        }
+        super._publishBudget(next, debounce);
+    }
+}
+
 export default class StealthHud extends Extension {
     enable() {
         this._running = true;
         this._pending = 0;
         this._panic = false;
+        this._standby = false;
         this._floatingHidden = false;
         this._hudConfig = null;
         this._manualCursorRelease = null;
@@ -47,6 +72,7 @@ export default class StealthHud extends Extension {
         this._store = new ConfigStore();
         this._store.reload();
         this._config = this._store.current;
+        this._standby = this._config.start_in_standby;
         this._supported = patchAvailable();
         this._dnd = new DndShield();
         this._cloaker = new WindowCloaker(window => this._windowsChanged(window), this._supported);
@@ -56,7 +82,7 @@ export default class StealthHud extends Extension {
             if (typeof display.set_force_freeze_screencast_cursor === 'function' &&
                 typeof display.get_force_freeze_screencast_cursor === 'function') {
                 this._cursorFreeze = new CursorFreeze(display);
-                this._hud = new TeleprompterHud(this._cursorFreeze, budget => {
+                this._hud = new VoiceFollowHud(this._cursorFreeze, budget => {
                     this._hudKeys?.setVisible(budget.visible);
                     this._dbus?.viewportChanged(budget);
                     this._queueUi();
@@ -120,13 +146,14 @@ export default class StealthHud extends Extension {
 
     _applyConfig(initial = false) {
         this._config = this._store.current;
-        if (this._config.show_floating_controls)
+        if (!this._standby && this._config.show_floating_controls)
             this._floatingHidden = false;
         this._border?.setConfig(this._config.local_border);
         this._cloaker.setConfig(this._config);
         const hudConfig = JSON.stringify([this._config.teleprompter, this._config.notes]);
         if (this._hud && hudConfig !== this._hudConfig) {
-            this._hud.setConfig(this._config.teleprompter, this._config.notes, this._store.directory, {initial});
+            this._hud.setConfig(this._config.teleprompter, this._config.notes, this._store.directory,
+                {initial: initial && !this._standby});
             this._hudConfig = hudConfig;
         }
 
@@ -136,8 +163,12 @@ export default class StealthHud extends Extension {
         }
         this._syncDnd();
         this._syncViews();
+        this._syncIndicator();
+        this._queueUi();
+    }
 
-        if (this._config.show_topbar_indicator) {
+    _syncIndicator() {
+        if (!this._standby && this._config.show_topbar_indicator) {
             if (!this._indicator)
                 this._indicator = new Indicator(this, this._config, this._supported);
             else
@@ -146,7 +177,6 @@ export default class StealthHud extends Extension {
             this._indicator.destroy();
             this._indicator = null;
         }
-        this._queueUi();
     }
 
     _syncDnd() {
@@ -167,7 +197,7 @@ export default class StealthHud extends Extension {
         this._pending = GLib.idle_add_once(GLib.PRIORITY_DEFAULT_IDLE, () => {
             this._pending = 0;
             this._indicator?.update(this._config, this.getStatus());
-            this._floating?.update(this._config.show_floating_controls);
+            this._floating?.update(!this._standby && this._config.show_floating_controls);
             this._dbus?.windowsChanged();
         });
     }
@@ -234,12 +264,25 @@ export default class StealthHud extends Extension {
     }
 
     isFloatingHidden() {
-        return this._floatingHidden;
+        return this._standby || this._floatingHidden;
+    }
+
+    wakeSession() {
+        this._standby = false;
+        this._floatingHidden = false;
+        this._applyConfig();
+        return true;
     }
 
     quitApp() {
         this._floatingHidden = true;
         this._floating?.update(false);
+        if (this._config.start_in_standby) {
+            this._standby = true;
+            this._hud?.setLayout({visible: false});
+            this._syncIndicator();
+            this._releaseManualCursor();
+        }
         Gio.DBus.session.call(
             'io.local.StealthHUD',
             '/io/local/StealthHUD',
@@ -339,6 +382,8 @@ export default class StealthHud extends Extension {
     }
 
     setTeleprompterVisible(visible) {
+        if (this._standby && visible)
+            return false;
         return this._hud?.setLayout({visible}) ?? false;
     }
 
@@ -346,7 +391,10 @@ export default class StealthHud extends Extension {
         if (!this._hud || json.length > 16384)
             return false;
         try {
-            return this._hud.setLayout(JSON.parse(json));
+            const layout = JSON.parse(json);
+            if (this._standby && layout?.visible)
+                return false;
+            return this._hud.setLayout(layout);
         } catch {
             return false;
         }

@@ -69,6 +69,9 @@ Manual (“Answer Now” Only)|يدوي (بزر «أجب الآن» فقط)
 Listen to My Mic for Context|استمع إلى المايك لإضافة كلامي إلى السياق
 Auto-Show Teleprompter on Answer|أظهر شريط التلقين تلقائيًا عند الإجابة
 Pause Detection (ms)|مدة التوقف عن الكلام (ملّي ثانية)
+Voice-Follow Auto-Scroll|التمرير التلقائي مع الكلام
+Reading Speed (WPM)|سرعة القراءة (كلمة في الدقيقة)
+Requires Listen to My Mic for Context.|يتطلّب تفعيل الاستماع إلى المايك لإضافة كلامك إلى السياق.
 Interview Context (Role / Resume Notes)|سياق المقابلة (الوظيفة أو ملاحظات السيرة الذاتية)
 Interview Context|سياق المقابلة
 Role and Resume Notes|الوظيفة وملاحظات السيرة الذاتية
@@ -99,6 +102,7 @@ Gemini returned no answer.|لم يُرجع Gemini إجابة.
 Connect the Teleprompter before starting the AI Companion.|وصّل شريط التلقين قبل بدء تشغيل المساعد.
 Save both API keys before starting.|احفظ مفتاحَي API قبل البدء.
 Connecting to audio…|جاري الاتصال بالصوت…
+Start Quiet on Login (Standby)|البدء في وضع السكون عند تسجيل الدخول
 Could not start the AI Companion.|تعذّر بدء تشغيل المساعد.
 Could not find the PipeWire audio devices.|تعذّر العثور على أجهزة الصوت في PipeWire.
 Select a playback device in Sound Settings before starting.|اختر جهاز إخراج من إعدادات الصوت قبل البدء.

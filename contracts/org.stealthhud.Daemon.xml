@@ -56,6 +56,9 @@
     <method name="GetViewportBudget">
       <arg name="json_budget" type="s" direction="out"/>
     </method>
+    <method name="WakeSession">
+      <arg name="ok" type="b" direction="out"/>
+    </method>
     <method name="QuitApp">
       <arg name="ok" type="b" direction="out"/>
     </method>

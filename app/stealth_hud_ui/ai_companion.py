@@ -8,9 +8,10 @@ import uuid
 
 from gi.repository import GLib
 
-from .ai_audio import FRAME_BYTES, PipeWireVadListener, pcm_rms, resolve_capture_targets
+from .ai_audio import FRAME_BYTES, FRAME_MS, PipeWireVadListener, pcm_rms, resolve_capture_targets
 from .ai_clients import AiError, GeminiStreamClient, GroqSttClient
 from .language import tr
+from .voice_scroll import VoiceFollowScroller
 
 MAX_TRANSCRIPT_CHARS = 2000
 MAX_HUD_CHARS = 32768
@@ -78,7 +79,7 @@ def _keep_latest(tasks, item):
 class _Answer:
     prompt: str
     contents: list
-    stream_id: str = field(default_factory=lambda: f"ai-{uuid.uuid4().hex[:10]}")
+    stream_id: str
     cancelled: Event = field(default_factory=Event)
 
 
@@ -93,6 +94,10 @@ class _Session:
     history_generation: int = 0
     manual_id: int = 0
     awaiting_manual: bool = False
+    voice_follow: VoiceFollowScroller | None = None
+    mic_voiced: bool = False
+    mic_speech_run: int = 0
+    voice_scroll_pending: bool = False
 
 
 def _jobs(tasks, stopped):
@@ -137,6 +142,8 @@ class AiCompanionService:
         if previous == "stream" and budget.get("mode") == "notes":
             self._cancel_answer(finalize=False)
             self.current_stream_id, self.current_stream_text = None, ""
+            if self.running and self._session.voice_follow:
+                self._session.voice_follow.reset()
             if self.ready:
                 self.on_status_change(tr("Listening…"))
 
@@ -157,6 +164,10 @@ class AiCompanionService:
         self._history = deque(maxlen=settings["max_history_turns"])
         self.on_transcript_update([])
         self._session = session = _Session(settings, keys)
+        self.current_stream_id, self.current_stream_text = None, ""
+        if settings["voice_follow_enabled"] and settings["listen_user_mic"]:
+            session.voice_follow = VoiceFollowScroller(
+                settings["reading_wpm"], settings["vad_threshold"], FRAME_MS / 1000)
         self.on_status_change(tr("Connecting to audio…"))
         if not self._workers:
             for inbox, worker in ((self._transcription_sessions, self._transcribe),
@@ -247,6 +258,8 @@ class AiCompanionService:
                 listener = PipeWireVadListener(
                     target, vad_threshold=threshold, silence_ms=silence,
                     on_utterance=lambda wav, role=speaker: self._enqueue_audio(session, role, wav),
+                    on_frame_rms=(lambda rms, voiced: self._mic_frame(session, rms, voiced))
+                    if speaker == "Candidate" and session.voice_follow else None,
                     on_failure=lambda: self._post(session, self._fail,
                                                   tr("The PipeWire recording stream ended.")),
                 )
@@ -256,6 +269,35 @@ class AiCompanionService:
             self._fail(session, tr("Could not start pw-record."))
             return
         self.on_status_change(tr("Listening…"))
+
+    def _mic_frame(self, session, rms, voiced):
+        # The capture thread records the latest VAD state. D-Bus stays on GLib's main thread.
+        if voiced != session.mic_voiced:
+            session.mic_speech_run += 1
+            session.mic_voiced = voiced
+        stream_id = self.current_stream_id
+        budget = self.budget
+        if (voiced and stream_id and budget.get("mode") == "stream" and budget.get("visible")
+                and not session.stopped.is_set()):
+            self._post(session, self._follow_voice, stream_id, session.mic_speech_run, rms)
+
+    def _follow_voice(self, session, stream_id, speech_run, rms):
+        if (not session.mic_voiced or speech_run != session.mic_speech_run or
+                session.voice_scroll_pending or stream_id != self.current_stream_id or
+                self.budget.get("mode") != "stream" or not self.budget.get("visible")):
+            return
+        viewport = self.budget.get("budget", {})
+        scroller = session.voice_follow
+        scroller.update(stream_id, self.current_stream_text,
+                        viewport.get("max_chars_per_line", 0), viewport.get("max_visible_lines", 0),
+                        self.budget.get("voice_follow"))
+        if scroller.on_frame_rms(rms, True):
+            session.voice_scroll_pending = True
+
+            def navigated(_ok, _error):
+                session.voice_scroll_pending = False
+
+            self.bus.call("NavigateTeleprompter", "(s)", ("scroll_down",), navigated)
 
     def _enqueue_audio(self, session, speaker, wav, *, urgent=False):
         if session.stopped.is_set():
@@ -323,8 +365,10 @@ class AiCompanionService:
 
     def _request_answer(self, session):
         self._cancel_answer()
+        # This stream ID keeps Shell on the spoken line as new chunks arrive.
+        prefix = "ai-follow" if session.voice_follow else "ai"
         answer = _Answer(build_system_prompt(self.budget, session.settings["interview_context"]),
-                         gemini_contents(self._history))
+                         gemini_contents(self._history), f"{prefix}-{uuid.uuid4().hex[:10]}")
         self._answer = answer
         self.on_status_change(tr("Streaming Answer…"))
         _keep_latest(session.answers, answer)
@@ -383,7 +427,8 @@ class AiCompanionService:
             self.current_stream_id, self.current_stream_text = answer.stream_id, ""
             if session.settings["auto_show_hud"] and not self.budget.get("visible"):
                 self._send(session, answer, "SetTeleprompterVisible", "(b)", (True,))
-            self._send(session, answer, "SetTeleprompterContent", "(sss)", (tr("AI Answer"), "", "stream"))
+            title = "" if session.voice_follow else tr("AI Answer")
+            self._send(session, answer, "SetTeleprompterContent", "(sss)", (title, "", "stream"))
         self.current_stream_text += chunk
         self._send(session, answer, "AppendStreamChunk", "(ssb)", (answer.stream_id, chunk, final))
 
