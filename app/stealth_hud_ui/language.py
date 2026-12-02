@@ -106,6 +106,15 @@ Notes|ملاحظات
 {lines} lines × {chars} chars (~{total} chars) · {mode} mode|{lines} سطر × {chars} حرف (حوالي {total} حرف) · وضع {mode}
 {width} × {height} px|{width} × {height} بكسل
 Layout & Appearance|التخطيط والمظهر
+Position|الموضع
+Top (Under Camera)|أعلى الشاشة (تحت الكاميرا)
+Custom (Pinned Anywhere)|مخصّص (مثبّت في أي مكان)
+X Position (px)|الموضع الأفقي X (بكسل)
+Y Position (px)|الموضع الرأسي Y (بكسل)
+Pinned Position|الموضع المثبّت
+Drag the top bar of the teleprompter on screen to pin it anywhere|اسحب الشريط العلوي للتليبرومتر على الشاشة لتثبيته في أي مكان
+Save Pinned Position|حفظ الموضع المثبّت
+Reset to Top|إرجاع لأعلى الشاشة
 Alignment|المحاذاة
 Center (Under Camera)|في المنتصف (تحت الكاميرا)
 Full Width|العرض الكامل

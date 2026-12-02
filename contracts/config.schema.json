@@ -137,6 +137,24 @@
             "right"
           ]
         },
+        "position_mode": {
+          "enum": ["top", "custom"],
+          "default": "top"
+        },
+        "x_px": {
+          "anyOf": [
+            {"type": "integer", "minimum": 0, "maximum": 8192},
+            {"type": "null"}
+          ],
+          "default": null
+        },
+        "y_px": {
+          "anyOf": [
+            {"type": "integer", "minimum": 0, "maximum": 8192},
+            {"type": "null"}
+          ],
+          "default": null
+        },
         "padding_px": {
           "type": "object",
           "properties": {

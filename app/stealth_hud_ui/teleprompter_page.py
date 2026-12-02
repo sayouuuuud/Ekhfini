@@ -11,6 +11,8 @@ from .config_store import ConfigError
 from .widgets import button, button_row, choices, choose_directory, group, spin, toggle
 
 ALIGNMENTS = ("center", "full", "left", "right")
+POSITIONS = ("top", "custom")
+POSITION_KEYS = ("position_mode", "x_px", "y_px")
 PADDING = ("top", "bottom", "left", "right")
 
 
@@ -26,6 +28,8 @@ class TeleprompterPage(Adw.PreferencesPage):
         self.index = None
         self.card_dirty = False
         self.restored_notes = []
+        self.live_position = None
+        self.live_position_mode = "top"
         live = group(self, tr("Live Controls"))
         self.visible_row = toggle(live, tr("Show Camera Teleprompter"), self._visibility)
         self.show_on_login_row = toggle(live, tr("Show on Login"), self._show_on_login)
@@ -40,6 +44,17 @@ class TeleprompterPage(Adw.PreferencesPage):
         live.add(navigation)
 
         appearance = group(self, tr("Layout & Appearance"))
+        self.position_mode = choices(appearance, tr("Position"),
+            (tr("Top (Under Camera)"), tr("Custom (Pinned Anywhere)")), self._position_mode)
+        self.x_px = spin(appearance, tr("X Position (px)"), 0, 3840, 1, lambda v: self._edit_coordinate("x_px", v))
+        self.y_px = spin(appearance, tr("Y Position (px)"), 0, 2160, 1, lambda v: self._edit_coordinate("y_px", v))
+        pin = Adw.ActionRow(title=tr("Pinned Position"),
+            subtitle=tr("Drag the top bar of the teleprompter on screen to pin it anywhere"))
+        self.save_pin_button = button(tr("Save Pinned Position"), self._save_pinned_position)
+        self.reset_top_button = button(tr("Reset to Top"), self._reset_to_top)
+        pin.add_suffix(self.save_pin_button)
+        pin.add_suffix(self.reset_top_button)
+        appearance.add(pin)
         self.alignment = choices(appearance, tr("Alignment"),
             (tr("Center (Under Camera)"), tr("Full Width"), tr("Left"), tr("Right")), self._alignment)
         self.percent_mode = toggle(appearance, tr("Use Percentage Width"), self._width_mode)
@@ -85,6 +100,11 @@ class TeleprompterPage(Adw.PreferencesPage):
         self.loading = True
         settings = config["teleprompter"]
         self.show_on_login_row.set_active(settings.get("show_on_login", False))
+        if self.live_position is not None:
+            self._show_position(self.live_position_mode, *self.live_position)
+        else:
+            self._show_position(settings.get("position_mode", "top"),
+                                settings.get("x_px") or 0, settings.get("y_px") or 0)
         self.alignment.set_selected(ALIGNMENTS.index(settings["alignment"]))
         self.percent_mode.set_active(settings["width_percent"] is not None)
         for row, value in [(self.width_px, settings["width_px"]), (self.width_percent, settings["width_percent"] or 50),
@@ -99,10 +119,20 @@ class TeleprompterPage(Adw.PreferencesPage):
             self.restored_notes = deepcopy(config["notes"])
             self.cards = deepcopy(self.restored_notes)
             self._update_cards(self.index if self.index is not None else settings["active_note_index"])
-        self._width_sensitivity()
+        self._position_sensitivity()
         self.loading = False
 
     def live_budget(self, data):
+        position = data.get("position_px", {})
+        mode = data.get("position_mode")
+        x, y = (position.get("x"), position.get("y")) if isinstance(position, dict) else (None, None)
+        if mode in POSITIONS and all(type(n) is int and 0 <= n <= 8192 for n in (x, y)):
+            self.live_position, self.live_position_mode = (x, y), mode
+            if not any(key in self.pending for key in POSITION_KEYS):
+                self._show_position(mode, x, y)
+        else:
+            self.live_position, self.live_position_mode = None, "top"
+        self._position_sensitivity()
         budget = data.get("budget")
         if not budget:
             self.budget_row.set_subtitle(tr("Viewport capacity is unavailable"))
@@ -142,8 +172,65 @@ class TeleprompterPage(Adw.PreferencesPage):
         if index < len(ALIGNMENTS):
             self._edit("alignment", ALIGNMENTS[index])
 
+    def _show_position(self, mode, x, y):
+        previous, self.loading = self.loading, True
+        self.position_mode.set_selected(POSITIONS.index(mode))
+        self.x_px.set_value(x)
+        self.y_px.set_value(y)
+        self.loading = previous
+
+    def _position_sensitivity(self):
+        custom = self.position_mode.get_selected() == POSITIONS.index("custom")
+        live_custom = self.live_position is not None and self.live_position_mode == "custom"
+        self.alignment.set_sensitive(not custom)
+        self.x_px.set_sensitive(custom)
+        self.y_px.set_sensitive(custom)
+        self.save_pin_button.set_sensitive(custom and live_custom)
+        self.reset_top_button.set_sensitive(custom or live_custom)
+        self._width_sensitivity()
+
+    def _position_mode(self, index):
+        if self.loading or index >= len(POSITIONS):
+            return
+        if POSITIONS[index] == "top":
+            self._reset_to_top()
+        else:
+            x, y = self.live_position or (int(self.x_px.get_value()), int(self.y_px.get_value()))
+            self.pending.update(position_mode="custom", x_px=x, y_px=y)
+            self._position_sensitivity()
+            self._schedule()
+
+    def _edit_coordinate(self, key, value):
+        if self.loading or self.position_mode.get_selected() != POSITIONS.index("custom"):
+            return
+        x, y = self.live_position or (int(self.x_px.get_value()), int(self.y_px.get_value()))
+        self.pending.setdefault("x_px", x)
+        self.pending.setdefault("y_px", y)
+        self.pending.update(position_mode="custom")
+        self.pending[key] = int(value)
+        self._schedule()
+
+    def _save_pinned_position(self):
+        if self.live_position is None or self.live_position_mode != "custom":
+            return
+        x, y = self.live_position
+        self.pending.setdefault("x_px", x)
+        self.pending.setdefault("y_px", y)
+        self.pending.update(position_mode="custom")
+        self.flush()
+
+    def _reset_to_top(self):
+        self._show_position("top", 0, 0)
+        self._position_sensitivity()
+        self.pending.update(position_mode="top", x_px=None, y_px=None)
+        self.flush()
+
+    def _full_width(self):
+        return (self.position_mode.get_selected() == POSITIONS.index("top")
+                and self.alignment.get_selected() == ALIGNMENTS.index("full"))
+
     def _width_sensitivity(self):
-        full = self.alignment.get_selected() == ALIGNMENTS.index("full")
+        full = self._full_width()
         percent = self.percent_mode.get_active()
         self.percent_mode.set_sensitive(not full)
         self.width_px.set_sensitive(not full and not percent)
@@ -159,7 +246,7 @@ class TeleprompterPage(Adw.PreferencesPage):
 
     def _edit(self, key, value, width=False):
         if not self.loading and (not width or (
-                self.alignment.get_selected() != 1 and
+                not self._full_width() and
                 (key == "width_percent") == self.percent_mode.get_active())):
             self.pending[key] = value
             self._schedule()

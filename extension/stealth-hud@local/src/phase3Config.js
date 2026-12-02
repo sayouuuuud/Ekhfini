@@ -3,7 +3,8 @@ import GLib from 'gi://GLib';
 export const MAX_TEXT = 32768;
 export const DEFAULT_LAYOUT = {
     visible: false, show_on_login: false, width_px: 680, width_percent: null, height_px: 120,
-    alignment: 'center', padding_px: {top: 8, bottom: 10, left: 16, right: 16},
+    alignment: 'center', position_mode: 'top', x_px: null, y_px: null,
+    padding_px: {top: 8, bottom: 10, left: 16, right: 16},
     font_size_px: 15, line_height: 1.2, opacity: 0.88, click_through: true,
     active_note_index: 0, notes_dir: null,
 };
@@ -35,6 +36,9 @@ export function normalizeLayout(value, base = DEFAULT_LAYOUT) {
         (result.width_percent !== null && !between(result.width_percent, 1, 100)) ||
         !integer(result.height_px, 1, 8192) ||
         !['center', 'full', 'left', 'right'].includes(result.alignment) ||
+        !['top', 'custom'].includes(result.position_mode) ||
+        (result.x_px !== null && !integer(result.x_px, 0, 8192)) ||
+        (result.y_px !== null && !integer(result.y_px, 0, 8192)) ||
         !Object.values(result.padding_px).every(n => integer(n, 0, 256)) ||
         !integer(result.font_size_px, 6, 128) || !between(result.line_height, 1, 4) ||
         !between(result.opacity, 0, 1) || typeof result.visible !== 'boolean' ||

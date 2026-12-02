@@ -43,6 +43,9 @@
     "width_percent": null,
     "height_px": 120,
     "alignment": "center",
+    "position_mode": "top",
+    "x_px": null,
+    "y_px": null,
     "padding_px": {
       "top": 8,
       "bottom": 10,

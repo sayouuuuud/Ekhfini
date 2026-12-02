@@ -10,6 +10,8 @@ import {expandPath, MAX_TEXT, normalizeLayout} from './phase3Config.js';
 import {FONT_FAMILY, HANDLE_HEIGHT, textDimensions, wrapText} from './viewportBudget.js';
 
 const BUDGET_DEBOUNCE_MS = 60;
+const MOVE_HANDLE_HEIGHT = 6;
+const POSITION_KEYS = ['position_mode', 'x_px', 'y_px'];
 const INK = new Cogl.Color({red: 245, green: 247, blue: 250, alpha: 255});
 const clamp = (n, min, max) => Math.max(min, Math.min(n, max));
 
@@ -66,8 +68,14 @@ export class TeleprompterHud {
             accessible_name: 'Resize teleprompter',
             style: 'background-color: rgba(190, 207, 230, 0.50); border-radius: 4px;',
         });
+        this._moveHandle = new St.Widget({
+            name: 'stealth-hud-move-handle', reactive: true, can_focus: false,
+            accessible_name: 'Move teleprompter',
+            style: 'background-color: rgba(190, 207, 230, 0.45); border-radius: 4px;',
+        });
         this._actor.add_child(this._text);
         this._actor.add_child(this._handle);
+        this._actor.add_child(this._moveHandle);
         Main.layoutManager.uiGroup.add_child(this._actor);
 
         this._handle.connect('button-press-event', (_actor, event) => this._beginResize(event));
@@ -76,6 +84,14 @@ export class TeleprompterHud {
             if (event.get_button() !== 1 || !this._drag)
                 return Clutter.EVENT_PROPAGATE;
             this.cancelResize();
+            return Clutter.EVENT_STOP;
+        });
+        this._moveHandle.connect('button-press-event', (_actor, event) => this._beginMove(event));
+        this._moveHandle.connect('motion-event', (_actor, event) => this._moveDrag(event));
+        this._moveHandle.connect('button-release-event', (_actor, event) => {
+            if (event.get_button() !== 1 || !this._move)
+                return Clutter.EVENT_PROPAGATE;
+            this.cancelMove();
             return Clutter.EVENT_STOP;
         });
         this._actor.connect('scroll-event', (_actor, event) => {
@@ -92,6 +108,7 @@ export class TeleprompterHud {
         });
         this._monitorId = Main.layoutManager.connect('monitors-changed', () => {
             this.cancelResize();
+            this.cancelMove();
             this._render();
         });
         this._sessionId = Main.sessionMode.connect('updated', () => this._render());
@@ -100,7 +117,12 @@ export class TeleprompterHud {
     setConfig(layout, cards, directory, {initial = false} = {}) {
         this._configuredCards = cards;
         this._directory = directory;
-        this._layout = layout;
+        const previous = this._configuredLayout;
+        this._configuredLayout = layout;
+        // Reloading notes or appearance must not discard an unsaved drag.
+        const position = previous && POSITION_KEYS.every(key => previous[key] === layout[key])
+            ? Object.fromEntries(POSITION_KEYS.map(key => [key, this._layout[key]])) : {};
+        this._layout = {...layout, ...position};
         if (initial)
             this._visible = Boolean(layout.show_on_login);
         this._loadCards();
@@ -223,7 +245,7 @@ export class TeleprompterHud {
     }
 
     _beginResize(event) {
-        if (event.get_button() !== 1 || this._drag)
+        if (event.get_button() !== 1 || this._drag || this._move)
             return Clutter.EVENT_PROPAGATE;
         const grab = global.stage.grab(this._handle);
         if (grab.is_revoked()) {
@@ -262,11 +284,67 @@ export class TeleprompterHud {
             this._changed(this._budget);
     }
 
+    _beginMove(event) {
+        const monitor = Main.layoutManager.primaryMonitor;
+        if (event.get_button() !== 1 || this._move || this._drag || !monitor)
+            return Clutter.EVENT_PROPAGATE;
+        const grab = global.stage.grab(this._moveHandle);
+        if (grab.is_revoked()) {
+            grab.dismiss();
+            return Clutter.EVENT_PROPAGATE;
+        }
+        const [px, py] = event.get_coords();
+        this._move = {
+            grab, release: this._freeze.acquire(), px, py,
+            originX: this._actor.x - monitor.x,
+            originY: this._actor.y - monitor.y,
+            revoked: grab.connect('notify::revoked', () => {
+                if (grab.is_revoked())
+                    this.cancelMove();
+            }),
+        };
+        return Clutter.EVENT_STOP;
+    }
+
+    _moveDrag(event) {
+        if (!this._move)
+            return Clutter.EVENT_PROPAGATE;
+        const [px, py] = event.get_coords();
+        const x_px = clamp(Math.round(this._move.originX + px - this._move.px), 0, 8192);
+        const y_px = clamp(Math.round(this._move.originY + py - this._move.py), 0, 8192);
+        const monitor = Main.layoutManager.primaryMonitor;
+        if (!monitor)
+            return Clutter.EVENT_PROPAGATE;
+        if (this._layout.position_mode === 'top' && this._layout.alignment === 'full') {
+            this.setLayout({position_mode: 'custom', x_px, y_px}, true);
+        } else {
+            const x = clamp(x_px, 0, Math.max(0, monitor.width - this._actor.width));
+            const y = clamp(y_px, 0, Math.max(0, monitor.height - this._actor.height));
+            this._layout = {...this._layout, position_mode: 'custom', x_px: x, y_px: y};
+            this._actor.set_position(monitor.x + x, monitor.y + y);
+            this._publishBudget({...this._budget, position_mode: 'custom', position_px: {x, y}}, true);
+        }
+        return Clutter.EVENT_STOP;
+    }
+
+    cancelMove(publish = true) {
+        if (!this._move)
+            return;
+        const {grab, release, revoked} = this._move;
+        this._move = null;
+        grab.disconnect(revoked);
+        grab.dismiss();
+        release();
+        if (this._clearBudgetTimer() && publish)
+            this._changed(this._budget);
+    }
+
     _syncVisibility() {
         const visible = this._visible && !!Main.layoutManager.primaryMonitor &&
             !Main.sessionMode.isLocked && !Main.sessionMode.isGreeter;
         if (!visible) {
             this.cancelResize();
+            this.cancelMove();
             this._actor.hide();
             this._actor.set_exclude_from_screencast(false);
         } else {
@@ -281,10 +359,14 @@ export class TeleprompterHud {
         const layout = this._layout;
         const pad = layout.padding_px;
         const context = this._actor.get_pango_context();
-        const size = textDimensions(layout, monitor, context);
+        const custom = layout.position_mode === 'custom';
+        const size = textDimensions(custom ? {...layout, alignment: 'center'} : layout, monitor, context);
         const inset = layout.alignment === 'right' ? monitor.width - size.width :
             layout.alignment === 'center' ? Math.floor((monitor.width - size.width) / 2) : 0;
-        this._actor.set_position(monitor.x + inset, monitor.y);
+        const pinned = custom && layout.x_px !== null && layout.y_px !== null;
+        const x = pinned ? clamp(layout.x_px, 0, monitor.width - size.width) : inset;
+        const y = pinned ? clamp(layout.y_px, 0, monitor.height - size.height) : 0;
+        this._actor.set_position(monitor.x + x, monitor.y + y);
         this._actor.set_size(size.width, size.height);
         this._actor.reactive = !layout.click_through;
         this._actor.set_style(`background-color: rgba(18, 21, 28, ${layout.opacity});`);
@@ -295,6 +377,11 @@ export class TeleprompterHud {
         this._handle.set_position(Math.floor((size.width - handleWidth) / 2), size.height - handleHeight);
         this._handle.set_size(handleWidth, handleHeight);
         this._handle.visible = handleHeight > 0;
+        const moveWidth = Math.min(72, size.width);
+        const moveHeight = Math.min(MOVE_HANDLE_HEIGHT, size.height);
+        this._moveHandle.set_position(Math.floor((size.width - moveWidth) / 2), 0);
+        this._moveHandle.set_size(moveWidth, moveHeight);
+        this._moveHandle.visible = moveWidth > 0 && moveHeight > 0;
         const card = this._override ?? this._cards[this._index] ?? {title: '', body: ''};
         const text = [card.title, card.body.replace(/^[ \t]*[-*] +/gm, '• ')].filter(Boolean).join('\n');
         this._lines = wrapText(context, size.font, size.textWidth, text);
@@ -314,16 +401,25 @@ export class TeleprompterHud {
             box_px: {width: size.width, height: size.height},
             padding_px: pad, font_family: FONT_FAMILY, font_size_px: layout.font_size_px,
             line_height_px: size.lineHeight, alignment: layout.alignment, budget: size.budget,
+            position_mode: layout.position_mode, position_px: {x, y},
         };
+        this._publishBudget(next, debounce);
+    }
+
+    _publishBudget(next, debounce) {
         if (JSON.stringify(next) !== JSON.stringify(this._budget)) {
             this._budget = next;
-            this._clearBudgetTimer();
-            if (debounce && this._drag) {
-                this._budgetTimer = GLib.timeout_add_once(GLib.PRIORITY_DEFAULT, BUDGET_DEBOUNCE_MS, () => {
-                    this._budgetTimer = 0;
-                    this._changed(this._budget);
-                });
+            if (debounce && (this._drag || this._move)) {
+                if (this._drag)
+                    this._clearBudgetTimer();
+                if (!this._budgetTimer) {
+                    this._budgetTimer = GLib.timeout_add_once(GLib.PRIORITY_DEFAULT, BUDGET_DEBOUNCE_MS, () => {
+                        this._budgetTimer = 0;
+                        this._changed(this._budget);
+                    });
+                }
             } else {
+                this._clearBudgetTimer();
                 this._changed(next);
             }
         }
@@ -339,6 +435,7 @@ export class TeleprompterHud {
 
     destroy() {
         this.cancelResize(false);
+        this.cancelMove(false);
         this._clearBudgetTimer();
         Main.layoutManager.disconnect(this._monitorId);
         Main.sessionMode.disconnect(this._sessionId);
