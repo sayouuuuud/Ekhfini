@@ -195,8 +195,7 @@ class _Session:
     manual_id: int = 0
     awaiting_manual: bool = False
     voice_follow: VoiceFollowScroller | None = None
-    mic_voiced: bool = False
-    mic_speech_run: int = 0
+    voice_frame_queued: bool = False
     voice_scroll_pending: bool = False
     targets: dict = field(default_factory=dict)
     watcher: PipeWireDeviceWatcher | None = None
@@ -568,20 +567,19 @@ class AiCompanionService:
             self.on_status_change(tr("Listening…"))
         return True
 
-    def _mic_frame(self, session, rms, voiced):
-        # The capture thread records the latest VAD state. D-Bus stays on GLib's main thread.
-        if voiced != session.mic_voiced:
-            session.mic_speech_run += 1
-            session.mic_voiced = voiced
+    def _mic_frame(self, session, rms, _voiced):
+        # Coalesce 100ms frames so D-Bus calls stay on GLib's main thread without queuing up.
         stream_id = self.current_stream_id
         budget = self.budget
-        if (voiced and stream_id and budget.get("mode") == "stream" and budget.get("visible")
+        if (stream_id and budget.get("mode") == "stream" and budget.get("visible")
+                and not session.voice_scroll_pending and not session.voice_frame_queued
                 and not session.stopped.is_set()):
-            self._post(session, self._follow_voice, stream_id, session.mic_speech_run, rms)
+            session.voice_frame_queued = True
+            self._post(session, self._follow_voice, stream_id, rms)
 
-    def _follow_voice(self, session, stream_id, speech_run, rms):
-        if (not session.mic_voiced or speech_run != session.mic_speech_run or
-                session.voice_scroll_pending or stream_id != self.current_stream_id or
+    def _follow_voice(self, session, stream_id, rms):
+        session.voice_frame_queued = False
+        if (session.voice_scroll_pending or stream_id != self.current_stream_id or
                 self.budget.get("mode") != "stream" or not self.budget.get("visible")):
             return
         viewport = self.budget.get("budget", {})
@@ -589,13 +587,20 @@ class AiCompanionService:
         scroller.update(stream_id, self.current_stream_text,
                         viewport.get("max_chars_per_line", 0), viewport.get("max_visible_lines", 0),
                         self.budget.get("voice_follow"))
-        if scroller.on_frame_rms(rms, True):
+        action = scroller.on_frame_rms(rms)
+        if not action:
+            return
+        kind, line_index, read_words = action
+        if kind == "progress":
+            self.bus.call("SetTeleprompterProgress", "(uu)", (line_index, read_words))
+        elif kind == "scroll":
             session.voice_scroll_pending = True
 
             def navigated(_ok, _error):
                 session.voice_scroll_pending = False
 
             self.bus.call("NavigateTeleprompter", "(s)", ("scroll_down",), navigated)
+            self.bus.call("SetTeleprompterProgress", "(uu)", (line_index, 0))
 
     def _enqueue_audio(self, session, speaker, wav, *, urgent=False):
         if session.stopped.is_set():
@@ -735,7 +740,8 @@ class AiCompanionService:
             prompt = (build_system_prompt(self.budget, "", settings["answer_style"]) +
                       " Analyze the provided screen and explain the solution concisely.")
             history = [{"speaker": "Interviewer", "text": "Explain and solve the task shown on screen."}]
-            answer = _Answer(prompt, gemini_contents(history), f"ai-{uuid.uuid4().hex[:10]}",
+            prefix = "ai-follow" if session.voice_follow else "ai"
+            answer = _Answer(prompt, gemini_contents(history), f"{prefix}-{uuid.uuid4().hex[:10]}",
                              settings["answer_style"], history, settings["gemini_model"],
                              settings["fallback_gemini_model"], False, settings["groq_chat_model"],
                              image_png=png)

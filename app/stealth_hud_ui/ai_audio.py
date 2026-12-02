@@ -15,6 +15,7 @@ FRAME_MS = 100
 FRAME_BYTES = SAMPLE_RATE * FRAME_MS // 1000 * 2
 MIN_SPEECH_MS = 400
 MAX_CLIP_MS = 20000
+WARMUP_FRAMES = 5
 
 
 def resolve_capture_targets(include_microphone=True):
@@ -41,7 +42,8 @@ def pcm_rms(chunk):
     if not samples:
         return 0.0
     values = struct.unpack(f"<{samples}h", chunk[:samples * 2])
-    return math.sqrt(sum(value * value for value in values) / samples) / 32768.0
+    mean = sum(values) / samples
+    return math.sqrt(sum((value - mean) ** 2 for value in values) / samples) / 32768.0
 
 
 def pcm_to_wav_bytes(pcm_chunks, sample_rate=SAMPLE_RATE):
@@ -84,12 +86,16 @@ class PipeWireVadListener:
         self._thread.start()
 
     def _read(self, stream):
+        warmup = WARMUP_FRAMES
         try:
             with stream:
                 while not self._stopped.is_set():
                     frame = stream.read(FRAME_BYTES)
                     if len(frame) != FRAME_BYTES:
                         break
+                    if warmup > 0:
+                        warmup -= 1
+                        continue
                     rms = pcm_rms(frame)
                     voiced = rms >= self.vad_threshold
                     with self._lock:

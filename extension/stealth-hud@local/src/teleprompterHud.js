@@ -13,6 +13,8 @@ const BUDGET_DEBOUNCE_MS = 60;
 const MOVE_HANDLE_HEIGHT = 18;
 const RESIZE_HANDLE_HEIGHT = 12;
 const POSITION_KEYS = ['position_mode', 'x_px', 'y_px'];
+const DIM_HEX = '#7c8899';
+const BRIGHT_HEX = '#f5f7fa';
 const INK = new Cogl.Color({red: 245, green: 247, blue: 250, alpha: 255});
 const clamp = (n, min, max) => Math.max(min, Math.min(n, max));
 
@@ -57,6 +59,7 @@ export class TeleprompterHud {
         this._visible = false;
         this._index = 0;
         this._line = 0;
+        this._readProgress = null;
         this._cards = [];
         this._mode = 'notes';
         this._actor = new St.Widget({
@@ -156,6 +159,7 @@ export class TeleprompterHud {
 
     _returnToNotes() {
         this._line = 0;
+        this._readProgress = null;
         this._mode = 'notes';
         this._override = null;
         this._stream = null;
@@ -197,6 +201,7 @@ export class TeleprompterHud {
         this._override = {title, body};
         this._stream = mode === 'stream' ? {id: null, final: false, title, body} : null;
         this._line = 0;
+        this._readProgress = null;
         this._render();
         return true;
     }
@@ -215,10 +220,37 @@ export class TeleprompterHud {
         };
         this._mode = 'stream';
         this._override = this._stream;
-        if (!same)
+        if (!same) {
             this._line = 0;
+            this._readProgress = null;
+        }
         this._render(!same || lastPage);
         return true;
+    }
+
+    setProgress(lineIndex, readWords) {
+        if (!Number.isInteger(lineIndex) || lineIndex < 0 ||
+            !Number.isInteger(readWords) || readWords < 0)
+            return false;
+        if (this._readProgress?.line === lineIndex && this._readProgress?.words === readWords)
+            return true;
+        this._readProgress = {line: lineIndex, words: readWords};
+        this._render();
+        return true;
+    }
+
+    _formatLineMarkup(line, absLine) {
+        if (!this._readProgress)
+            return null;
+        if (absLine < this._readProgress.line)
+            return `<span foreground="${DIM_HEX}">${GLib.markup_escape_text(line, -1)}</span>`;
+        if (absLine > this._readProgress.line)
+            return null;
+        const tokens = line.match(/\S+\s*/g) ?? [];
+        const count = clamp(this._readProgress.words, 0, tokens.length);
+        const readPart = GLib.markup_escape_text(tokens.slice(0, count).join(''), -1);
+        const unreadPart = GLib.markup_escape_text(tokens.slice(count).join(''), -1);
+        return `<span foreground="${DIM_HEX}">${readPart}</span><span foreground="${BRIGHT_HEX}">${unreadPart}</span>`;
     }
 
     navigate(action) {
@@ -418,6 +450,9 @@ export class TeleprompterHud {
         for (const [index, line] of this._lines.slice(this._line, this._line + rows).entries()) {
             const actor = new Clutter.Text({text: line, color: INK, single_line_mode: true});
             actor.set_font_description(size.font);
+            const markup = this._formatLineMarkup(line, this._line + index);
+            if (markup !== null)
+                actor.set_markup(markup);
             actor.set_position(0, index * size.lineHeight);
             actor.set_size(size.textWidth, size.lineHeight);
             this._text.add_child(actor);

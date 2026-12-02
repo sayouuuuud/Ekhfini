@@ -26,6 +26,7 @@ export class DbusService {
             SetTeleprompterContent: (...args) => controller.setTeleprompterContent(...args),
             AppendStreamChunk: (...args) => controller.appendStreamChunk(...args),
             NavigateTeleprompter: action => controller.navigateTeleprompter(action),
+            SetTeleprompterProgress: (line, words) => controller.setTeleprompterProgress(line, words),
             GetViewportBudget: () => JSON.stringify(controller.getViewportBudget()),
             WakeSession: () => controller.wakeSession(),
             QuitApp: () => controller.quitApp(),

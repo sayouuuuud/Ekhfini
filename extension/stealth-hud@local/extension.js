@@ -438,6 +438,10 @@ export default class StealthHud extends Extension {
         return this._hud?.navigate(action) ?? false;
     }
 
+    setTeleprompterProgress(line, words) {
+        return this._hud?.setProgress(line, words) ?? false;
+    }
+
     getViewportBudget() {
         return this._hud?.budget ?? {};
     }
