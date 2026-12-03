@@ -109,6 +109,15 @@ class GroqSttClient(_Provider):
         self._request("GET", f"{GROQ_API}/models")
 
 
+def _thinking_config(model: str) -> dict | None:
+    m = (model or "").lower()
+    if m.startswith("gemini-2.5-flash"):
+        return {"thinkingBudget": 0}
+    if m.startswith(("gemini-3.", "gemini-3-")):
+        return {"thinkingLevel": "LOW"}
+    return None
+
+
 class GeminiStreamClient(_Provider):
     name = "Gemini"
 
@@ -121,7 +130,7 @@ class GeminiStreamClient(_Provider):
         return f"{GEMINI_MODELS}/{model}"
 
     def stream_answer(self, system_prompt, contents, model="gemini-2.5-flash", cancel_event=None,
-                      image_png_bytes=None, max_tokens=450):
+                      image_png_bytes=None, max_tokens=450, image_mime_type="image/png"):
         if cancel_event is not None and cancel_event.is_set():
             return
         url = f"{self._model_url(model)}:streamGenerateContent"
@@ -131,11 +140,14 @@ class GeminiStreamClient(_Provider):
             if user_turn is None:
                 raise AiError(tr("Could not prepare the screen for Gemini."))
             user_turn["parts"].append({"inline_data": {
-                "mime_type": "image/png", "data": base64.b64encode(image_png_bytes).decode("ascii")}})
+                "mime_type": image_mime_type, "data": base64.b64encode(image_png_bytes).decode("ascii")}})
+        generation_config = {"temperature": 0.4, "maxOutputTokens": max_tokens}
+        if (tc := _thinking_config(model)) is not None:
+            generation_config["thinkingConfig"] = tc
         payload = {
             "system_instruction": {"parts": [{"text": system_prompt}]},
             "contents": contents,
-            "generationConfig": {"temperature": 0.4, "maxOutputTokens": max_tokens},
+            "generationConfig": generation_config,
         }
         try:
             with self._client.stream("POST", url, params={"alt": "sse"}, json=payload) as response:

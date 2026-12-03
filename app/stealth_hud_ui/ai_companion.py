@@ -12,7 +12,7 @@ from threading import Event, Lock, Thread
 from time import monotonic
 import uuid
 
-from gi.repository import GLib
+from gi.repository import GdkPixbuf, GLib
 
 from .ai_audio import FRAME_BYTES, FRAME_MS, PipeWireDeviceWatcher, PipeWireVadListener, pcm_rms, resolve_capture_targets
 from .ai_clients import AiError, GeminiStreamClient, GroqChatClient, GroqSttClient
@@ -193,6 +193,7 @@ class _Answer:
     groq_fallback_enabled: bool
     groq_chat_model: str
     image_png: bytes | None = None
+    image_mime_type: str = "image/png"
     cancelled: Event = field(default_factory=Event)
 
 
@@ -218,6 +219,30 @@ class _Session:
     rebind_running: bool = False
     rebind_pending: bool = False
     failed_listeners: dict = field(default_factory=dict)
+
+
+def _compress_screen_image(png_bytes: bytes) -> tuple[bytes, str]:
+    try:
+        loader = GdkPixbuf.PixbufLoader.new_with_type("png")
+        try:
+            loader.write(png_bytes)
+        finally:
+            loader.close()
+        pixbuf = loader.get_pixbuf()
+        if pixbuf is None:
+            return png_bytes, "image/png"
+        width, height = pixbuf.get_width(), pixbuf.get_height()
+        if width > 1280 and height > 0:
+            scaled_height = max(1, round(height * 1280 / width))
+            pixbuf = pixbuf.scale_simple(1280, scaled_height, GdkPixbuf.InterpType.BILINEAR)
+            if pixbuf is None:
+                return png_bytes, "image/png"
+        ok, jpeg_bytes = pixbuf.save_to_bufferv("jpeg", ["quality"], ["80"])
+        if ok and jpeg_bytes:
+            return bytes(jpeg_bytes), "image/jpeg"
+    except GLib.Error:
+        pass
+    return png_bytes, "image/png"
 
 
 def _answer_max_tokens(answer):
@@ -797,6 +822,7 @@ class AiCompanionService:
                 return
             if self._closed or not self.bus.connected:
                 return
+            image_bytes, image_mime = _compress_screen_image(png)
             self._cancel_answer()
             if self._vision_session:
                 self._vision_session.stopped.set()
@@ -813,7 +839,7 @@ class AiCompanionService:
             answer = _Answer(prompt, gemini_contents(history), f"{prefix}-{uuid.uuid4().hex[:10]}",
                              settings["answer_style"], history, settings["gemini_model"],
                              settings["fallback_gemini_model"], False, settings["groq_chat_model"],
-                             image_png=png)
+                             image_png=image_bytes, image_mime_type=image_mime)
             self._answer = answer
             self.on_status_change(tr("Streaming Answer…"))
 
@@ -891,7 +917,8 @@ class AiCompanionService:
                                                       max_tokens=max_tokens)
                     else:
                         stream = gemini.stream_answer(answer.prompt, answer.contents, model, answer.cancelled,
-                                                      image_png_bytes=answer.image_png, max_tokens=max_tokens)
+                                                      image_png_bytes=answer.image_png, max_tokens=max_tokens,
+                                                      image_mime_type=answer.image_mime_type)
                     published_any = self._consume_answer(session, answer, stream, published_any, pending, remaining, last_sent)
                 return
             except AiError as error:
