@@ -56,12 +56,13 @@ def pcm_to_wav_bytes(pcm_chunks, sample_rate=SAMPLE_RATE):
 
 class PipeWireVadListener:
     def __init__(self, target, *, vad_threshold, silence_ms, on_utterance,
-                 on_frame_rms=None, on_failure=None):
+                 on_frame_rms=None, on_frame_pcm=None, on_failure=None):
         self.target = target
         self.vad_threshold = vad_threshold
         self.silence_ms = silence_ms
         self.on_utterance = on_utterance
         self.on_frame_rms = on_frame_rms
+        self.on_frame_pcm = on_frame_pcm
         self.on_failure = on_failure
         self._pre_roll = deque(maxlen=3)
         self._frames = []
@@ -104,6 +105,8 @@ class PipeWireVadListener:
                             self.on_utterance(pcm_to_wav_bytes(frames))
                     if self.on_frame_rms:
                         self.on_frame_rms(rms, voiced)
+                    if self.on_frame_pcm:
+                        self.on_frame_pcm(frame)
         except OSError:
             pass
         finally:

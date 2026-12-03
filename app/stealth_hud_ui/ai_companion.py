@@ -18,7 +18,8 @@ from .ai_audio import FRAME_BYTES, FRAME_MS, PipeWireDeviceWatcher, PipeWireVadL
 from .ai_clients import AiError, GeminiStreamClient, GroqChatClient, GroqSttClient
 from .ai_secrets import ANSWER_STYLES, MAX_CONTEXT, read_context_file
 from .language import tr
-from .voice_scroll import VoiceFollowScroller
+from .voice_scroll import TranscriptWordFollower
+from .vosk_engine import VoskWordStream, vosk_available
 
 MAX_TRANSCRIPT_CHARS = 2000
 MAX_HUD_CHARS = 32768
@@ -206,9 +207,11 @@ class _Session:
     history_generation: int = 0
     manual_id: int = 0
     awaiting_manual: bool = False
-    voice_follow: VoiceFollowScroller | None = None
-    voice_frame_queued: bool = False
-    voice_scroll_pending: bool = False
+    voice_follow: TranscriptWordFollower | None = None
+    vosk_queue: Queue = field(default_factory=lambda: Queue(maxsize=50))
+    vosk_worker: Thread | None = None
+    vosk_stream: VoskWordStream | None = None
+    vosk_grammar_words: list[str] = field(default_factory=list)
     targets: dict = field(default_factory=dict)
     watcher: PipeWireDeviceWatcher | None = None
     rebind_lock: Lock = field(default_factory=Lock)
@@ -342,8 +345,22 @@ class AiCompanionService:
             self.current_stream_id, self.current_stream_text = None, ""
             if self.running and self._session.voice_follow:
                 self._session.voice_follow.reset()
+                self._session.vosk_grammar_words = []
+                self._enqueue_vosk_control(self._session, "reset")
             if self.ready:
                 self.on_status_change(tr("Listening…"))
+        elif self.running and self._session.voice_follow and self.current_stream_id and budget.get("mode") == "stream":
+            viewport = budget.get("budget", {})
+            vocab = self._session.voice_follow.update(
+                self.current_stream_id,
+                self.current_stream_text,
+                viewport.get("max_chars_per_line", 69),
+                viewport.get("max_visible_lines", 1),
+                budget.get("voice_follow"),
+            )
+            if vocab is not None and vocab != self._session.vosk_grammar_words:
+                self._session.vosk_grammar_words = vocab
+                self._enqueue_vosk_control(self._session, "grammar", vocab)
 
     def start(self):
         if self._closed or self.running:
@@ -371,9 +388,10 @@ class AiCompanionService:
         self.on_transcript_update([])
         self._session = session = _Session(settings, keys)
         self.current_stream_id, self.current_stream_text = None, ""
-        if settings["voice_follow_enabled"] and settings["listen_user_mic"]:
-            session.voice_follow = VoiceFollowScroller(
-                settings["reading_wpm"], settings["vad_threshold"], FRAME_MS / 1000)
+        if settings["voice_follow_enabled"] and settings["listen_user_mic"] and vosk_available():
+            session.voice_follow = TranscriptWordFollower()
+            session.vosk_worker = Thread(target=self._vosk_loop, args=(session,), daemon=True)
+            session.vosk_worker.start()
         self.on_status_change(tr("Connecting to audio…"))
         if not self._workers:
             for inbox, worker in ((self._transcription_sessions, self._transcribe),
@@ -395,6 +413,7 @@ class AiCompanionService:
             return
         self._session = None
         session.stopped.set()
+        _keep_latest(session.vosk_queue, None)
         self._cancel_answer()
         if session.watcher:
             session.watcher.stop()
@@ -486,7 +505,7 @@ class AiCompanionService:
         listener = PipeWireVadListener(
             target, vad_threshold=session.settings["vad_threshold"], silence_ms=session.settings["silence_ms"],
             on_utterance=lambda wav: self._enqueue_audio(session, speaker, wav),
-            on_frame_rms=(lambda rms, voiced: self._mic_frame(session, rms, voiced))
+            on_frame_pcm=(lambda frame: self._enqueue_vosk_pcm(session, frame))
             if speaker == "Candidate" and session.voice_follow else None,
             on_failure=lambda: self._schedule_rebind(session, speaker, listener),
         )
@@ -585,40 +604,69 @@ class AiCompanionService:
             self.on_status_change(tr("Listening…"))
         return True
 
-    def _mic_frame(self, session, rms, _voiced):
-        # Coalesce 100ms frames so D-Bus calls stay on GLib's main thread without queuing up.
-        stream_id = self.current_stream_id
-        budget = self.budget
-        if (stream_id and budget.get("mode") == "stream" and budget.get("visible")
-                and not session.voice_scroll_pending and not session.voice_frame_queued
-                and not session.stopped.is_set()):
-            session.voice_frame_queued = True
-            self._post(session, self._follow_voice, stream_id, rms)
+    def _enqueue_vosk_control(self, session, cmd, payload=None):
+        if session.stopped.is_set():
+            return
+        _keep_latest(session.vosk_queue, (cmd, payload))
 
-    def _follow_voice(self, session, stream_id, rms):
-        session.voice_frame_queued = False
-        if (session.voice_scroll_pending or stream_id != self.current_stream_id or
-                self.budget.get("mode") != "stream" or not self.budget.get("visible")):
+    def _enqueue_vosk_pcm(self, session, frame):
+        budget = self.budget
+        if (session.stopped.is_set() or not session.voice_follow
+                or not self.current_stream_id or budget.get("mode") != "stream"
+                or not budget.get("visible")):
+            return
+        try:
+            session.vosk_queue.put_nowait(("pcm", frame))
+        except Full:
+            pass
+
+    def _vosk_loop(self, session):
+        vosk = None
+        try:
+            vosk = VoskWordStream()
+            session.vosk_stream = vosk
+            while not session.stopped.is_set():
+                try:
+                    item = session.vosk_queue.get(timeout=0.2)
+                except Empty:
+                    continue
+                if item is None or session.stopped.is_set():
+                    break
+                cmd, payload = item
+                if cmd == "grammar":
+                    vosk.set_grammar(payload)
+                elif cmd == "reset":
+                    vosk.reset()
+                elif cmd == "pcm":
+                    spoken = vosk.accept_pcm(payload)
+                    if spoken:
+                        self._post(session, self._apply_spoken_words, spoken)
+        except (OSError, RuntimeError):
+            pass
+        finally:
+            session.vosk_stream = None
+            if vosk is not None:
+                vosk.close()
+
+    def _apply_spoken_words(self, session, spoken_words):
+        if (not session.voice_follow or not self.current_stream_id
+                or self.budget.get("mode") != "stream" or not self.budget.get("visible")):
             return
         viewport = self.budget.get("budget", {})
-        scroller = session.voice_follow
-        scroller.update(stream_id, self.current_stream_text,
-                        viewport.get("max_chars_per_line", 0), viewport.get("max_visible_lines", 0),
-                        self.budget.get("voice_follow"))
-        action = scroller.on_frame_rms(rms)
-        if not action:
-            return
-        kind, line_index, read_words = action
-        if kind == "progress":
-            self.bus.call("SetTeleprompterProgress", "(uu)", (line_index, read_words))
-        elif kind == "scroll":
-            session.voice_scroll_pending = True
-
-            def navigated(_ok, _error):
-                session.voice_scroll_pending = False
-
-            self.bus.call("NavigateTeleprompter", "(s)", ("scroll_down",), navigated)
-            self.bus.call("SetTeleprompterProgress", "(uu)", (line_index, 0))
+        session.voice_follow.update(
+            self.current_stream_id,
+            self.current_stream_text,
+            viewport.get("max_chars_per_line", 69),
+            viewport.get("max_visible_lines", 1),
+            self.budget.get("voice_follow"),
+        )
+        actions = session.voice_follow.on_spoken_words(spoken_words)
+        for action in actions:
+            if action[0] == "scroll":
+                for _ in range(action[1]):
+                    self.bus.call("NavigateTeleprompter", "(s)", ("scroll_down",))
+            elif action[0] == "progress":
+                self.bus.call("SetTeleprompterProgress", "(uu)", (action[1], action[2]))
 
     def _enqueue_audio(self, session, speaker, wav, *, urgent=False):
         if session.stopped.is_set():
@@ -755,9 +803,12 @@ class AiCompanionService:
             session = self._session or _Session(settings, keys)
             if not self._session:
                 self._vision_session = session
-            prompt = (build_system_prompt(self.budget, "", settings["answer_style"]) +
-                      " Analyze the provided screen and explain the solution concisely.")
-            history = [{"speaker": "Interviewer", "text": "Explain and solve the task shown on screen."}]
+            prompt = (
+                build_system_prompt(self.budget, "", settings["answer_style"]) +
+                " NEVER describe the screen or repeat the question (never say 'The screen shows...'). "
+                "Answer the question on screen directly in 1 to 2 crisp spoken sentences, including key concrete facts or numbers (such as exact length, date, formula, or complexity)."
+            )
+            history = [{"speaker": "Interviewer", "text": "Answer the question shown on screen directly with key facts."}]
             prefix = "ai-follow" if session.voice_follow else "ai"
             answer = _Answer(prompt, gemini_contents(history), f"{prefix}-{uuid.uuid4().hex[:10]}",
                              settings["answer_style"], history, settings["gemini_model"],
@@ -882,7 +933,8 @@ class AiCompanionService:
     def _publish(self, session, answer, chunk, final):
         if self._answer is not answer:
             return
-        if self.current_stream_id != answer.stream_id:
+        is_new_stream = self.current_stream_id != answer.stream_id
+        if is_new_stream:
             if not chunk:
                 if final:
                     self._finish_answer(session, answer, tr("Gemini returned no answer."))
@@ -894,6 +946,21 @@ class AiCompanionService:
             self._send(session, answer, "SetTeleprompterContent", "(sss)", (title, "", "stream"))
         self.current_stream_text += chunk
         self._send(session, answer, "AppendStreamChunk", "(ssb)", (answer.stream_id, chunk, final))
+        if session.voice_follow and self.current_stream_id:
+            if is_new_stream:
+                session.vosk_grammar_words = []
+                self._enqueue_vosk_control(session, "reset")
+            viewport = self.budget.get("budget", {})
+            vocab = session.voice_follow.update(
+                self.current_stream_id,
+                self.current_stream_text,
+                viewport.get("max_chars_per_line", 69),
+                viewport.get("max_visible_lines", 1),
+                self.budget.get("voice_follow"),
+            )
+            if vocab is not None and vocab != session.vosk_grammar_words:
+                session.vosk_grammar_words = vocab
+                self._enqueue_vosk_control(session, "grammar", vocab)
 
     def _send(self, session, answer, method, signature, args):
         def done(ok, error):
