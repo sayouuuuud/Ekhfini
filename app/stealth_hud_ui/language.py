@@ -48,6 +48,11 @@ Session|الجلسة
 Start Listening|ابدأ الاستماع
 Stop Listening|أوقف الاستماع
 Live Actions|إجراءات الجلسة
+AI Mode|وضع الذكاء الاصطناعي
+Interview Mode (Humanized + .md Persona)|وضع المقابلة (أسلوب طبيعي + ملف السيرة)
+Assessment Mode (Direct + Locked Teleprompter)|وضع التقييم (إجابات مباشرة + قفل التلقين)
+Interview Mode|وضع المقابلة
+Assessment Mode|وضع التقييم
 Session Export & Review|تصدير ومراجعة الجلسة
 Save Transcript (.md)|حفظ نص الجلسة (.md)
 Review Performance|مراجعة الأداء

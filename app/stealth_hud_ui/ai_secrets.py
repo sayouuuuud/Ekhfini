@@ -11,6 +11,7 @@ from gi.repository import GLib
 from .language import tr
 
 DEFAULT_AI_SETTINGS = {
+    "ai_mode": "interview",
     "gemini_model": "gemini-2.5-flash",
     "fallback_gemini_model": "gemini-2.5-flash-lite",
     "groq_fallback_enabled": True,
@@ -33,6 +34,7 @@ DEFAULT_KEYS = {"groq_api_key": "", "gemini_api_key": ""}
 MAX_CONTEXT = 24576
 MAX_CONTEXT_BYTES = 512 * 1024
 ANSWER_STYLES = ("concise", "star", "technical")
+AI_MODES = ("interview", "assessment")
 
 
 def valid_model(model):
@@ -89,7 +91,8 @@ def read_context_file(path, max_chars=MAX_CONTEXT) -> str:
 
 def _validate_settings(settings):
     return (
-        valid_model(settings["gemini_model"])
+        settings["ai_mode"] in AI_MODES
+        and valid_model(settings["gemini_model"])
         and (settings["fallback_gemini_model"] == "" or valid_model(settings["fallback_gemini_model"]))
         and type(settings["groq_fallback_enabled"]) is bool
         and valid_groq_chat_model(settings["groq_chat_model"])

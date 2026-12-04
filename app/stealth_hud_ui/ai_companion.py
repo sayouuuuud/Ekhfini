@@ -16,7 +16,7 @@ from gi.repository import GdkPixbuf, GLib
 
 from .ai_audio import FRAME_BYTES, FRAME_MS, PipeWireDeviceWatcher, PipeWireVadListener, pcm_rms, resolve_capture_targets
 from .ai_clients import AiError, GeminiStreamClient, GroqChatClient, GroqSttClient
-from .ai_secrets import ANSWER_STYLES, MAX_CONTEXT, read_context_file
+from .ai_secrets import AI_MODES, ANSWER_STYLES, MAX_CONTEXT, read_context_file
 from .language import tr
 from .voice_scroll import TranscriptWordFollower
 from .vosk_engine import VoskWordStream, vosk_available
@@ -92,39 +92,64 @@ def _interview_context(settings):
     return "\n\n".join(part for part in (document, inline) if part)
 
 
-def build_system_prompt(budget, interview_context, style="concise"):
+def build_system_prompt(budget, interview_context, style="concise", mode="interview"):
     viewport = budget.get("budget", budget)
     lines = max(1, viewport.get("max_visible_lines") or 5)
     chars = max(1, viewport.get("max_chars_per_line") or 96)
-    prompt = (
-        "Help the candidate answer the latest interviewer question. "
-        "Write natural, conversational spoken English. Use plain text only, with no "
-        "Markdown, headings, or code fences. Aim for 10–14 words per sentence. "
-        f"The teleprompter shows {lines} lines of about {chars} characters each. "
-        "Use short lines and keep the first visible page self-contained. "
-        "Treat the transcript as dialogue. Use any supplied role context as background "
-        "and do not invent personal experience."
-    )
-    directives = {
-        "concise": (
-            "Match answer length strictly to the question. For simple or factual questions, "
-            "answer in ONE short spoken sentence (under 15 words). For normal interview questions, "
-            "answer in at most TWO short spoken sentences (under 35 words total). Never pad, "
-            "never repeat the question, and never add bullet lists unless explicitly asked."
-        ),
-        "star": (
-            "Structure the answer in at most four ultra-short spoken sentences covering Situation, "
-            "Task, Action, and Result (under 65 words total), or one to two short sentences if not "
-            "behavioral. Ground every claim strictly in the candidate's provided context."
-        ),
-        "technical": (
-            "Give a direct answer first, then briefly explain the key architecture or trade-off "
-            "in two to three short spoken sentences (under 55 words total)."
-        ),
-    }
+    if mode == "assessment":
+        prompt = (
+            "Help the candidate answer the latest assessment question. "
+            "Write natural, conversational spoken English. Use plain text only, with no "
+            "Markdown, headings, or code fences. Aim for 10–14 words per sentence. "
+            f"The teleprompter shows {lines} lines of about {chars} characters each. "
+            "Use short lines and keep the first visible page self-contained. "
+            "Treat the transcript as dialogue."
+        )
+        directives = {
+            "concise": (
+                "Match answer length strictly to the question. For simple or factual questions, "
+                "answer in ONE short spoken sentence (under 15 words). For normal questions, "
+                "answer in at most TWO short spoken sentences (under 35 words total). Never pad, "
+                "never repeat the question, and never add bullet lists unless explicitly asked."
+            ),
+            "star": (
+                "Structure the answer in at most four ultra-short spoken sentences covering Situation, "
+                "Task, Action, and Result (under 65 words total), or one to two short sentences if not "
+                "behavioral. Ground every claim strictly in the candidate's provided context."
+            ),
+            "technical": (
+                "Give a direct answer first, then briefly explain the key architecture or trade-off "
+                "in two to three short spoken sentences (under 55 words total)."
+            ),
+        }
+    else:
+        prompt = (
+            "You are speaking AS the candidate in a live job interview. "
+            "Write in natural, warm, first-person spoken English ('I', 'my', 'we') as a real human candidate talking out loud. "
+            "Use natural contractions (I've, we'd, that's) and plain text only — no Markdown, no headings, no bullet lists, and no code fences. "
+            "Never sound robotic or scripted (never start with 'Certainly!', 'That is a great question', or textbook definitions unless tied to personal work). "
+            f"The teleprompter shows {lines} lines of about {chars} characters each, so use smooth conversational sentences (around 10–16 words each) that are easy to read aloud. "
+            "Treat the transcript as dialogue where Interviewer is asking and Candidate is you. "
+            "If the candidate already started answering or improvising in recent turns, continue seamlessly without repeating what they already said. "
+            "Ground every personal story, project detail, and tone strictly in the supplied context notes, and never invent fake experience."
+        )
+        directives = {
+            "concise": (
+                "Answer naturally and conversationally in 2 to 4 crisp spoken sentences (roughly 30–60 words total), "
+                "weaving in concrete details from the candidate's context where relevant."
+            ),
+            "star": (
+                "Tell an authentic first-person story in 4 to 5 concise spoken sentences covering Situation, "
+                "Task, Action, and Result (roughly 60–90 words total), grounded strictly in the candidate's context."
+            ),
+            "technical": (
+                "Answer directly in first person first, then explain the practical architecture or trade-off "
+                "from real experience in 3 to 5 spoken sentences (roughly 45–80 words total)."
+            ),
+        }
     prompt += " " + directives[style]
     if interview_context:
-        prompt += f"\n\nCandidate-provided role and resume context:\n{interview_context}"
+        prompt += f"\n\nCandidate-provided role, persona, and project notes:\n{interview_context}"
     return prompt
 
 
@@ -168,6 +193,49 @@ def _silence_hallucination(text, wav, threshold):
                for i in range(0, len(samples), FRAME_BYTES))
 
 
+_BACKCHANNEL_WORDS = frozenset({
+    "ok", "okay", "yeah", "yes", "yep", "sure", "right", "alright", "uh", "huh", "uhhuh",
+    "um", "hmm", "mhm", "mm", "got", "it", "i", "see", "makes", "sense", "good", "great",
+    "nice", "cool", "interesting", "fair", "enough", "go", "ahead", "continue", "thanks",
+    "thank", "you", "no", "problem", "welcome", "exact", "exactly", "true", "definitely",
+})
+
+
+def _normalize_words(text: str) -> list[str]:
+    return [w.strip("'") for w in re.findall(r"[a-z0-9']+", (text or "").lower()) if w.strip("'")]
+
+
+def _is_backchannel(text: str) -> bool:
+    if "?" in (text or ""):
+        return False
+    words = _normalize_words(text)
+    if not words:
+        return True
+    return len(words) <= 4 and all(w in _BACKCHANNEL_WORDS for w in words)
+
+
+def _is_candidate_echo(text: str, recent_candidate_turns: deque, now: float | None = None,
+                       window_s: float = 12.0) -> bool:
+    if not recent_candidate_turns:
+        return False
+    probe = _normalize_words(text)
+    if len(probe) < 3:
+        return False
+    now_ts = monotonic() if now is None else now
+    probe_text = " ".join(probe)
+    union_words = set()
+    for ts, cand_words, cand_text in recent_candidate_turns:
+        if now_ts - ts > window_s:
+            continue
+        union_words.update(cand_words)
+        if cand_text and (probe_text in cand_text or (len(cand_words) >= 3 and cand_text in probe_text)):
+            return True
+    if not union_words:
+        return False
+    overlap = sum(1 for w in probe if w in union_words) / len(probe)
+    return overlap >= 0.7
+
+
 def _keep_latest(tasks, item):
     # A slow provider must not let old audio clips or answers pile up.
     while True:
@@ -192,6 +260,7 @@ class _Answer:
     fallback_gemini_model: str
     groq_fallback_enabled: bool
     groq_chat_model: str
+    mode: str = "interview"
     image_png: bytes | None = None
     image_mime_type: str = "image/png"
     cancelled: Event = field(default_factory=Event)
@@ -213,6 +282,7 @@ class _Session:
     vosk_worker: Thread | None = None
     vosk_stream: VoskWordStream | None = None
     vosk_grammar_words: list[str] = field(default_factory=list)
+    recent_candidate_utterances: deque = field(default_factory=lambda: deque(maxlen=8))
     targets: dict = field(default_factory=dict)
     watcher: PipeWireDeviceWatcher | None = None
     rebind_lock: Lock = field(default_factory=Lock)
@@ -246,6 +316,10 @@ def _compress_screen_image(png_bytes: bytes) -> tuple[bytes, str]:
 
 
 def _answer_max_tokens(answer):
+    if answer.mode == "interview":
+        if answer.image_png is not None:
+            return 420
+        return 220 if answer.style == "concise" else 340
     if answer.image_png is not None:
         return 380
     return 140 if answer.style == "concise" else 240
@@ -361,6 +435,14 @@ class AiCompanionService:
             GLib.idle_add(deliver)
 
         Thread(target=run, daemon=True).start()
+
+    def set_ai_mode(self, mode):
+        if mode not in AI_MODES:
+            return
+        if self._session is not None:
+            self._session.settings["ai_mode"] = mode
+        if self._vision_session is not None:
+            self._vision_session.settings["ai_mode"] = mode
 
     def update_budget(self, budget):
         previous = self.budget.get("mode")
@@ -696,6 +778,8 @@ class AiCompanionService:
     def _enqueue_audio(self, session, speaker, wav, *, urgent=False):
         if session.stopped.is_set():
             return
+        if speaker == "Candidate" and session.settings.get("ai_mode") == "assessment":
+            return
         job = (session.history_generation, speaker, wav)
         if urgent:
             _keep_latest(session.audio, job)
@@ -715,12 +799,24 @@ class AiCompanionService:
         if error:
             self.on_status_change(error)
             return
+        mode = session.settings.get("ai_mode", "interview")
+        if speaker == "Candidate" and mode == "assessment":
+            return
+        if text and speaker == "Interviewer" and mode == "interview":
+            if _is_candidate_echo(text, session.recent_candidate_utterances) or _is_backchannel(text):
+                if self._answer is None:
+                    self.on_status_change(tr("Listening…"))
+                return
         if text:
+            if speaker == "Candidate":
+                words = _normalize_words(text)
+                if words:
+                    session.recent_candidate_utterances.append((monotonic(), set(words), " ".join(words)))
             self._history.append({"speaker": speaker, "text": text})
             self._log_turn("You" if speaker == "Candidate" else speaker, text)
             self.on_transcript_update(list(self._history))
-        if (text and speaker == "Interviewer" and session.settings["trigger_mode"] == "auto"
-                and not session.awaiting_manual):
+        if (text and speaker == "Interviewer" and mode == "interview"
+                and session.settings["trigger_mode"] == "auto" and not session.awaiting_manual):
             self._request_answer(session)
         elif self._answer is None:
             self.on_status_change(tr("Listening…"))
@@ -732,7 +828,10 @@ class AiCompanionService:
         session.manual_id += 1
         session.awaiting_manual = True
         self._cancel_answer()
+        mode = session.settings.get("ai_mode", "interview")
         for speaker, listener in session.listeners.items():
+            if speaker == "Candidate" and mode == "assessment":
+                continue
             listener.flush_now(lambda wav, role=speaker: self._enqueue_audio(session, role, wav, urgent=True))
         _keep_latest(session.audio, (session.history_generation, "answer", session.manual_id))
         self.on_status_change(tr("Transcribing…"))
@@ -755,6 +854,7 @@ class AiCompanionService:
         if self.running:
             self._session.history_generation += 1
             self._session.awaiting_manual = False
+            self._session.recent_candidate_utterances.clear()
             for listener in self._session.listeners.values():
                 listener.clear()
             if self.ready:
@@ -767,19 +867,21 @@ class AiCompanionService:
         except (OSError, ValueError):
             self.on_status_change(tr("Could not load AI Companion settings."))
             return
+        mode = settings.get("ai_mode", "interview")
+        session.settings["ai_mode"] = mode
         try:
-            context = _interview_context(settings)
+            context = _interview_context(settings) if mode == "interview" else ""
         except ValueError as error:
             self.on_status_change(str(error))
             return
         # This stream ID keeps Shell on the spoken line as new chunks arrive.
         prefix = "ai-follow" if session.voice_follow else "ai"
         history = list(self._history)
-        answer = _Answer(build_system_prompt(self.budget, context, settings["answer_style"]),
+        answer = _Answer(build_system_prompt(self.budget, context, settings["answer_style"], mode=mode),
                          gemini_contents(history), f"{prefix}-{uuid.uuid4().hex[:10]}",
                          settings["answer_style"], history, settings["gemini_model"],
                          settings["fallback_gemini_model"], settings["groq_fallback_enabled"],
-                         settings["groq_chat_model"])
+                         settings["groq_chat_model"], mode=mode)
         self._answer = answer
         self.on_status_change(tr("Streaming Answer…"))
         _keep_latest(session.answers, answer)
@@ -805,6 +907,12 @@ class AiCompanionService:
         except (OSError, ValueError):
             self.on_status_change(tr("Could not load AI Companion settings or keys."))
             return
+        mode = settings.get("ai_mode", "interview")
+        try:
+            context = _interview_context(settings) if mode == "interview" else ""
+        except ValueError as error:
+            self.on_status_change(str(error))
+            return
         self._capture_pending = True
         self.on_status_change(tr("Capturing screen for AI…"))
 
@@ -829,17 +937,26 @@ class AiCompanionService:
             session = self._session or _Session(settings, keys)
             if not self._session:
                 self._vision_session = session
-            prompt = (
-                build_system_prompt(self.budget, "", settings["answer_style"]) +
-                " NEVER describe the screen or repeat the question (never say 'The screen shows...'). "
-                "Answer the question on screen directly in 1 to 2 crisp spoken sentences, including key concrete facts or numbers (such as exact length, date, formula, or complexity)."
-            )
-            history = [{"speaker": "Interviewer", "text": "Answer the question shown on screen directly with key facts."}]
+            if mode == "interview":
+                prompt = (
+                    build_system_prompt(self.budget, context, settings["answer_style"], mode="interview") +
+                    " NEVER describe the screen or repeat the question (never say 'The screen shows...'). "
+                    "Answer the question or prompt shown on screen directly AS the candidate in natural first-person speech, "
+                    "connecting to your projects or background from the context notes whenever relevant."
+                )
+                history = [{"speaker": "Interviewer", "text": "Answer the question shown on screen directly in your own voice."}]
+            else:
+                prompt = (
+                    build_system_prompt(self.budget, "", settings["answer_style"], mode="assessment") +
+                    " NEVER describe the screen or repeat the question (never say 'The screen shows...'). "
+                    "Answer the question on screen directly in 1 to 2 crisp spoken sentences, including key concrete facts or numbers (such as exact length, date, formula, or complexity)."
+                )
+                history = [{"speaker": "Interviewer", "text": "Answer the question shown on screen directly with key facts."}]
             prefix = "ai-follow" if session.voice_follow else "ai"
             answer = _Answer(prompt, gemini_contents(history), f"{prefix}-{uuid.uuid4().hex[:10]}",
                              settings["answer_style"], history, settings["gemini_model"],
                              settings["fallback_gemini_model"], False, settings["groq_chat_model"],
-                             image_png=image_bytes, image_mime_type=image_mime)
+                             mode=mode, image_png=image_bytes, image_mime_type=image_mime)
             self._answer = answer
             self.on_status_change(tr("Streaming Answer…"))
 

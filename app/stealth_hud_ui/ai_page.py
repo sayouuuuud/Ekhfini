@@ -5,7 +5,7 @@ from gi.repository import Adw, GLib, Gtk
 
 from .ai_clients import AiError, test_gemini, test_groq
 from .ai_companion import AiCompanionService
-from .ai_secrets import ANSWER_STYLES, AiStore, DEFAULT_AI_SETTINGS, DEFAULT_KEYS, MAX_CONTEXT, read_context_file, valid_key, valid_model
+from .ai_secrets import AI_MODES, ANSWER_STYLES, AiStore, DEFAULT_AI_SETTINGS, DEFAULT_KEYS, MAX_CONTEXT, read_context_file, valid_key, valid_model
 from .language import tr
 from .widgets import button, button_row, choices, choose_file, group, spin, toggle
 
@@ -28,6 +28,12 @@ class AiPage(Adw.PreferencesPage):
         self.status, self.listen = button_row(live, tr("Session"), tr("Start Listening"),
                                               self._toggle_listening, tr("Idle"))
         self.listen.add_css_class("suggested-action")
+        self.ai_mode = choices(
+            live,
+            tr("AI Mode"),
+            (tr("Interview Mode (Humanized + .md Persona)"), tr("Assessment Mode (Direct + Locked Teleprompter)")),
+            self._ai_mode_changed,
+        )
         actions = Adw.ActionRow(title=tr("Live Actions"))
         self.answer = button(tr("Answer Now"), lambda: self.service.answer_now())
         self.solve = button(tr("Solve Screen"), lambda: self.service.solve_screen())
@@ -148,6 +154,7 @@ class AiPage(Adw.PreferencesPage):
             keys = DEFAULT_KEYS
             self.status.set_subtitle(tr("Could not load AI Companion keys."))
         self._settings = settings
+        self.ai_mode.set_selected(AI_MODES.index(settings["ai_mode"]))
         self.groq_key.set_text(keys["groq_api_key"])
         self.gemini_key.set_text(keys["gemini_api_key"])
         self.gemini_model.set_text(settings["gemini_model"])
@@ -180,6 +187,13 @@ class AiPage(Adw.PreferencesPage):
     def _choose(self, key, options, index):
         if index < len(options):
             self._save_setting(key, options[index])
+
+    def _ai_mode_changed(self, index):
+        if index >= len(AI_MODES):
+            return
+        mode = AI_MODES[index]
+        if self._save_setting("ai_mode", mode) and not self._loading and self.service is not None:
+            self.service.set_ai_mode(mode)
 
     def _voice_follow_changed(self, enabled):
         self.reading_wpm.set_sensitive(enabled)

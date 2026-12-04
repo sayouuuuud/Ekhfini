@@ -114,7 +114,11 @@ class TranscriptWordFollower:
         actions: list[tuple] = []
         for raw in words:
             word = normalize_word(raw)
-            if not word or word == "unk":
+            if not word:
+                continue
+            if word == "unk":
+                # Off-script improvisation clears the phrase buffer so unrelated words never form a false jump.
+                self._recent_spoken.clear()
                 continue
             self._recent_spoken.append(word)
             if self._cursor >= len(self._tokens):

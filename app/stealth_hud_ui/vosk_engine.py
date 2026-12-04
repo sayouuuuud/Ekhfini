@@ -93,18 +93,18 @@ class VoskWordStream:
         is_final = self._lib.vosk_recognizer_accept_waveform(self._rec, pcm_bytes, len(pcm_bytes))
         if is_final:
             raw = self._lib.vosk_recognizer_result(self._rec)
-            text = json.loads(raw.decode("utf-8")).get("text", "") if raw else ""
+            text = json.loads(raw.decode("utf-8", errors="replace")).get("text", "") if raw else ""
             words = text.split()
             prefix = _common_prefix_len(self._last_partial_words, words)
             self._last_partial_words = []
-            return [w for w in words[prefix:] if w != "[unk]"]
+            return words[prefix:]
 
         raw = self._lib.vosk_recognizer_partial_result(self._rec)
-        partial = json.loads(raw.decode("utf-8")).get("partial", "") if raw else ""
+        partial = json.loads(raw.decode("utf-8", errors="replace")).get("partial", "") if raw else ""
         words = partial.split()
         prefix = _common_prefix_len(self._last_partial_words, words)
         self._last_partial_words = words
-        return [w for w in words[prefix:] if w != "[unk]"]
+        return words[prefix:]
 
     def close(self):
         rec, self._rec = self._rec, None
