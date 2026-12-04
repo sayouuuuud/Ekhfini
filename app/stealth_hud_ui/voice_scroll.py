@@ -33,7 +33,12 @@ class TranscriptWordFollower:
             self.stream_id = stream_id
 
         wrapper = textwrap.TextWrapper(width=max(1, int(chars_per_line or 1)), break_on_hyphens=False)
-        wrapped = [
+        has_live_layout = live and live.get("stream_id") == stream_id
+        cue_lines = 0
+        if text.startswith("Q: "):
+            cue, _, text = text.partition("\n")
+            cue_lines = (live.get("cue_lines") if has_live_layout else None) or len(wrapper.wrap(cue))
+        wrapped = [""] * cue_lines + [
             line
             for paragraph in text.split("\n")
             for line in (wrapper.wrap(paragraph) or [""])
@@ -50,7 +55,7 @@ class TranscriptWordFollower:
         ]
         self._last_top = max(0, len(wrapped) - max(1, int(visible_lines or 1)))
 
-        if live and live.get("stream_id") == stream_id:
+        if has_live_layout:
             self._last_top = live["last_top_line"]
             if self._awaiting_top_line is not None:
                 if live["top_line"] >= self._awaiting_top_line:

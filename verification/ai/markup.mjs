@@ -1,7 +1,7 @@
 import Pango from 'gi://Pango';
 import PangoCairo from 'gi://PangoCairo';
 
-import {answerLineMarkup, openingLength, wrapMarkup} from '../../extension/stealth-hud@local/src/answerMarkup.js';
+import {answerLineMarkup, openingLength, splitQuestionCue, wrapMarkup} from '../../extension/stealth-hud@local/src/answerMarkup.js';
 import {normalizeLayout} from '../../extension/stealth-hud@local/src/phase3Config.js';
 import {wrapText} from '../../extension/stealth-hud@local/src/viewportBudget.js';
 
@@ -41,3 +41,16 @@ try {
     rejected = true;
 }
 check(rejected, 'Layout rejects non-boolean highlighting settings');
+
+const {cue, answer} = splitQuestionCue('Q: إزاي أراجع <المحتوى>؟\nI check the first lesson.');
+const cueMarkup = answerLineMarkup(cue, 0, Infinity, true, true);
+const [cueValid, , plainCue] = Pango.parse_markup(cueMarkup, -1, '\0');
+check(cueValid && plainCue === cue && cueMarkup.includes('#a7f3d0') &&
+    cueMarkup.includes('style="italic"') && !cueMarkup.includes('#7c8899'),
+'The Q: cue is escaped and stays mint even after the answer advances');
+check(answerLineMarkup(answer, openingLength(answer), 2, true).includes('#7c8899') &&
+    splitQuestionCue('I check it.\nQ: later').cue === '' && splitQuestionCue('q: lower case').cue === '',
+'Only an uppercase first-line cue bypasses the answer read-progress dimming');
+const wrappedCue = wrapText(context, font, 60, cue, cueMarkup);
+check(wrappedCue.length > 1 && wrappedCue.join('').replaceAll(' ', '') === cue.replaceAll(' ', ''),
+    'Wrapped Arabic cue preserves every word');

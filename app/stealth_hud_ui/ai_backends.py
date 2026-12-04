@@ -1,5 +1,6 @@
 """Stream answers through pre-authenticated, locally installed CLI backends."""
 import codecs
+import errno
 import json
 import os
 from pathlib import Path
@@ -62,6 +63,7 @@ DEFAULT_CLI_PRESETS = {
 
 _PLACEHOLDER = re.compile(r"\{(prompt|system_prompt|model|image_path)\}")
 _MAX_OUTPUT = 1024 * 1024
+_SAFE_LINUX_ARG_BYTES = 120_000
 
 
 def _resolve_binary(name):
@@ -272,7 +274,7 @@ class CliStreamClient:
             if not allowed:
                 raise AiError(tr("Antigravity CLI requires deny rules for commands and file access."))
 
-    def _command(self, values):
+    def _command(self, values, *, json_stdin=False):
         self.check_ready()
         args = _expand_args(self.args, values)
         if self.backend == "codex_cli":
@@ -287,6 +289,13 @@ class CliStreamClient:
                                   "-c", 'web_search="disabled"', "-c", 'approval_policy="never"',
                                   "-c", "project_doc_max_bytes=0"]
         elif self.backend == "antigravity_cli":
+            if json_stdin:
+                args = [arg for arg in args if not arg.startswith("--print=")]
+                for flag in ("-p", "--print", "--prompt"):
+                    if flag in args:
+                        index = args.index(flag)
+                        del args[index:index + 2]
+                args += ["--input-format", "stream-json"]
             required = ["--sandbox", "--disable-slash-commands"]
             if "--mode" not in args:
                 required.append("--mode=plan")
@@ -346,10 +355,19 @@ class CliStreamClient:
                     image = Path(file.name)
                     os.fchmod(file.fileno(), 0o600)
                     file.write(image_png_bytes)
-            values = {"prompt": prompt, "system_prompt": system_prompt, "model": model or self.model,
-                      "image_path": str(image) if image else ""}
-            command = self._command(values)
-            payload = prompt.encode("utf-8") if self.stdin_prompt else None
+            encoded_prompt = prompt.encode("utf-8")
+            # Linux limits a single argv entry to about 128 KiB on a 4 KiB-page system.
+            # Antigravity's streaming stdin keeps long Unicode context intact.
+            json_stdin = (self.backend == "antigravity_cli" and self.preset["stream_format"] == "jsonl"
+                          and "stream-json" in self.args and len(encoded_prompt) >= _SAFE_LINUX_ARG_BYTES)
+            values = {"prompt": "" if json_stdin else prompt, "system_prompt": system_prompt,
+                      "model": model or self.model, "image_path": str(image) if image else ""}
+            command = self._command(values, json_stdin=json_stdin)
+            if json_stdin:
+                event = {"event": "user", "message": {"content": prompt}}
+                payload = (json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8")
+            else:
+                payload = encoded_prompt if self.stdin_prompt else None
             chunks = self._run(command, payload, cancel_event)
             try:
                 yield from self._answer_chunks(chunks)
@@ -396,7 +414,9 @@ class CliStreamClient:
                     finally:
                         if not completed:
                             _stop_process(process)
-        except OSError:
+        except OSError as error:
+            if error.errno == errno.E2BIG:
+                raise AiError(tr("This CLI command needs stdin to accept the full context.")) from None
             raise AiError(tr("Could not start the selected answer CLI.")) from None
 
     @staticmethod

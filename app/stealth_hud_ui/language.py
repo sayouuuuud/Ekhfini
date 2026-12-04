@@ -37,6 +37,26 @@ def tr(message):
 
 
 ARABIC = dict(line.split("|", 1) for line in """
+Candidate Profile / CV (.md / .txt)|ملف المرشح / السيرة الذاتية (.md / .txt)
+Choose Candidate Profile File|اختَر ملف المرشح
+Role & Interview Notes (.md / .txt)|ملاحظات الوظيفة والمقابلة (.md / .txt)
+Choose Role & Interview Notes File|اختَر ملف ملاحظات الوظيفة والمقابلة
+Inline Role & Interview Notes|ملاحظات الوظيفة والمقابلة المكتوبة هنا
+Inline Notes|الملاحظات المكتوبة هنا
+English Level|مستوى الإنجليزية
+B1/B2 Plain Spoken|إنجليزية محكية بسيطة (B1/B2)
+Natural C1|إنجليزية محكية طبيعية (C1)
+Show 1-Line Question Simplifier|اعرض تبسيط السؤال في سطر واحد
+Simplifier Language|لغة تبسيط السؤال
+Speakable Cues (3 Lines)|تلميحات سهلة النطق (3 سطور)
+Concise Spoken|إجابة شفهية مختصرة
+Context Budget|حدود نص السياق
+This CLI command needs stdin to accept the full context.|أمر التشغيل ده يحتاج الإدخال القياسي لاستقبال السياق كاملًا.
+Context exceeds the limit. Only text within the listed limits is sent.|النص تجاوز الحد. هيتبعت بس الجزء اللي جوّه الحدود الموضّحة.
+{path} · {count} characters|{path} · ‏{count} حرف
+Arabic|العربية
+Profile: {count} / {limit}|ملف المرشح: {count} / {limit}
+Role Notes: {count} / {limit}|ملاحظات الوظيفة: {count} / {limit}
 Highlight Key Terms & Opening|تمييز الخلاصة والمصطلحات
 Quick Refine|تحسين سريع للإجابة
 Shorter|اختصر

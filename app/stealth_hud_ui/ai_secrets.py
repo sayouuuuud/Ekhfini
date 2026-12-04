@@ -28,6 +28,9 @@ DEFAULT_AI_SETTINGS = {
     "groq_fallback_enabled": True,
     "groq_chat_model": "openai/gpt-oss-20b",
     "answer_style": "concise",
+    "english_level": "b1_b2",
+    "show_question_simplifier": True,
+    "simplifier_language": "en",
     "groq_stt_model": "whisper-large-v3-turbo",
     "language": "en",
     "trigger_mode": "auto",
@@ -40,12 +43,17 @@ DEFAULT_AI_SETTINGS = {
     "max_history_turns": 12,
     "interview_context": "",
     "context_file": None,
-    "job_context_file": None,
+    "role_notes_file": None,
 }
 DEFAULT_KEYS = {"groq_api_key": "", "gemini_api_key": ""}
-MAX_CONTEXT = 24576
+MAX_PROFILE_CHARS = 48_000
+MAX_ROLE_NOTES_CHARS = 32_000
+MAX_CONTEXT = MAX_PROFILE_CHARS + MAX_ROLE_NOTES_CHARS
+MAX_GROQ_CONTEXT = 16_000
 MAX_CONTEXT_BYTES = 512 * 1024
-ANSWER_STYLES = ("concise", "star", "technical")
+ANSWER_STYLES = ("cues", "concise", "star", "technical")
+ENGLISH_LEVELS = ("b1_b2", "natural_c1")
+SIMPLIFIER_LANGUAGES = ("en", "ar")
 AI_MODES = ("interview", "assessment")
 GROQ_RATE_HEADERS = tuple(f"x-ratelimit-{field}-{unit}"
                          for unit in ("requests", "tokens")
@@ -101,7 +109,8 @@ def read_context_file(path, max_chars=MAX_CONTEXT) -> str:
         raise ValueError(tr("The selected context file must be UTF-8 text.")) from None
     if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", text):
         raise ValueError(tr("The selected context file must be UTF-8 text."))
-    return text.replace("\r\n", "\n").replace("\r", "\n")[:max_chars].rstrip()
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return text if max_chars is None else text[:max_chars].rstrip()
 
 
 def _valid_cli_model_name(model):
@@ -156,6 +165,9 @@ def _validate_settings(settings):
         and type(settings["groq_fallback_enabled"]) is bool
         and valid_groq_chat_model(settings["groq_chat_model"])
         and settings["answer_style"] in ANSWER_STYLES
+        and settings["english_level"] in ENGLISH_LEVELS
+        and type(settings["show_question_simplifier"]) is bool
+        and settings["simplifier_language"] in SIMPLIFIER_LANGUAGES
         and settings["groq_stt_model"] in ("whisper-large-v3-turbo", "whisper-large-v3")
         and isinstance(settings["language"], str)
         and re.fullmatch(r"[a-z]{2}", settings["language"]) is not None
@@ -172,9 +184,9 @@ def _validate_settings(settings):
         and type(settings["max_history_turns"]) is int
         and 2 <= settings["max_history_turns"] <= 40
         and isinstance(settings["interview_context"], str)
-        and len(settings["interview_context"]) <= MAX_CONTEXT
+        and len(settings["interview_context"]) <= MAX_ROLE_NOTES_CHARS
         and _valid_context_path(settings["context_file"])
-        and _valid_context_path(settings["job_context_file"])
+        and _valid_context_path(settings["role_notes_file"])
     )
 
 
@@ -233,6 +245,8 @@ class AiStore:
         if not isinstance(raw, dict):
             raise ValueError("Invalid AI Companion file")
         defaults = {**DEFAULT_AI_SETTINGS, "cli_models": DEFAULT_AI_SETTINGS["cli_models"].copy()}
+        if "job_context_file" in raw:
+            raw.setdefault("role_notes_file", raw.pop("job_context_file"))
         settings = {**defaults, **raw}
         raw_models = raw.get("cli_models")
         merged_models = {**DEFAULT_AI_SETTINGS["cli_models"], **(raw_models if isinstance(raw_models, dict) else {})}
@@ -248,6 +262,8 @@ class AiStore:
     def save_settings(self, patch):
         current = self.load_settings()
         patch = dict(patch)
+        if "job_context_file" in patch:
+            patch.setdefault("role_notes_file", patch.pop("job_context_file"))
         if isinstance(patch.get("cli_models"), dict):
             patch["cli_models"] = {**current["cli_models"], **patch["cli_models"]}
         settings = {**current, **patch}

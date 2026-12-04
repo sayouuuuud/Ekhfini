@@ -4,6 +4,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import datetime
 from queue import Empty, Full, Queue
+import re
 import shutil
 from threading import Event, Lock, Thread
 from time import monotonic
@@ -23,15 +24,17 @@ from .ai_prompts import (
     build_screen_ocr_prompt,
     build_screen_prompt,
     build_system_prompt,
+    context_budget_status,
     gemini_contents,
     groq_messages,
     interview_context,
     is_backchannel,
     is_candidate_echo,
+    is_non_question_turn,
     normalize_words,
     silence_hallucination,
 )
-from .ai_secrets import AI_MODES, ANSWER_STYLES, read_context_file
+from .ai_secrets import AI_MODES, ANSWER_STYLES, DEFAULT_AI_SETTINGS
 from .ai_transcript import (
     MAX_SESSION_LOG,
     format_transcript_markdown,
@@ -45,6 +48,38 @@ from .voice_scroll import TranscriptWordFollower
 from .vosk_engine import VoskWordStream, vosk_available
 
 MAX_HUD_CHARS = 32768
+_SPEAKER_PREFIX = re.compile(r"^(?:Candidate|Assistant|Answer|AI|You|Me|Sayed)\s*:\s*", re.IGNORECASE)
+_OPENING_BUFFER_CHARS = 28
+_MIN_ANSWER_CHARS = 12
+_RECENT_CANDIDATE_SPEECH_SECONDS = 3.0
+
+
+def _prompt_options(settings):
+    return {key: settings.get(key, DEFAULT_AI_SETTINGS[key])
+            for key in ("english_level", "show_question_simplifier", "simplifier_language")}
+
+
+def _answer_opening(text, *, final=False):
+    """Wait for real answer text before replacing the last complete HUD stream."""
+    text = text.lstrip()
+    if not final and len(text) < _OPENING_BUFFER_CHARS and not any(mark in text for mark in ("\n", ":")):
+        return None
+    text = _SPEAKER_PREFIX.sub("", text, count=1)
+    cue = ""
+    if text.startswith("Q: "):
+        question, newline, text = text.partition("\n")
+        if not newline:
+            return None
+        cue = question.rstrip() + newline
+        text = _SPEAKER_PREFIX.sub("", text.lstrip(), count=1)
+    if not text.strip():
+        return None
+    first_line, newline, _ = text.partition("\n")
+    short_complete = len(first_line.strip()) >= 3 and (
+        newline or (final and first_line.rstrip().endswith((".", "!", "?", "؟", "…"))))
+    if len("".join(text.split())) < _MIN_ANSWER_CHARS and not short_complete:
+        return None
+    return cue + text
 
 
 def _keep_latest(tasks, item):
@@ -97,6 +132,7 @@ class _Session:
     vosk_grammar_words: list[str] = field(default_factory=list)
     recent_candidate_utterances: deque = field(default_factory=lambda: deque(maxlen=8))
     last_interviewer_utterance: tuple[float, str] | None = None
+    last_candidate_speech_at: float = float("-inf")
     targets: dict = field(default_factory=dict)
     watcher: PipeWireDeviceWatcher | None = None
     rebind_lock: Lock = field(default_factory=Lock)
@@ -288,13 +324,11 @@ class AiCompanionService:
         except AiError as error:
             self.on_status_change(str(error))
             return
-        for key in ("context_file", "job_context_file"):
-            if path := settings.get(key):
-                try:
-                    read_context_file(path)
-                except ValueError as error:
-                    self.on_status_change(str(error))
-                    return
+        try:
+            context_budget_status(settings)
+        except ValueError as error:
+            self.on_status_change(str(error))
+            return
         if self._vision_session is not None:
             self._vision_session.stopped.set()
             self._vision_session = None
@@ -429,9 +463,14 @@ class AiCompanionService:
         self.on_status_change(tr("Listening…"))
 
     def _new_listener(self, session, speaker, target):
+        def note_candidate_speech(_rms, voiced):
+            if voiced:
+                session.last_candidate_speech_at = monotonic()
+
         listener = PipeWireVadListener(
             target, vad_threshold=session.settings["vad_threshold"], silence_ms=session.settings["silence_ms"],
             on_utterance=lambda wav: self._enqueue_audio(session, speaker, wav),
+            on_frame_rms=note_candidate_speech if speaker == "Candidate" else None,
             on_frame_pcm=(lambda frame: self._enqueue_vosk_pcm(session, frame))
             if speaker == "Candidate" and session.voice_follow else None,
             on_failure=lambda: self._schedule_rebind(session, speaker, listener),
@@ -622,21 +661,30 @@ class AiCompanionService:
         mode = session.settings.get("ai_mode", "interview")
         if speaker == "Candidate" and mode == "assessment":
             return
-        if text and speaker == "Interviewer" and mode == "interview":
+        now = monotonic()
+        interview_turn = bool(text and speaker == "Interviewer" and mode == "interview")
+        non_question = False
+        if interview_turn:
             if is_candidate_echo(text, session.recent_candidate_utterances) or is_backchannel(text):
-                if self._answer is None:
+                if self._answer is None and not session.awaiting_manual:
                     self.on_status_change(tr("Listening…"))
                 return
+            non_question = is_non_question_turn(text)
+        recent_short_interruption = (
+            interview_turn and now - session.last_candidate_speech_at < _RECENT_CANDIDATE_SPEECH_SECONDS
+            and bool(self.current_stream_id and self.current_stream_text and self.budget.get("visible", True))
+            and not any(mark in text for mark in ("?", "؟")) and len(normalize_words(text)) < 6
+        )
         if text:
             if speaker == "Candidate":
-                now = monotonic()
+                session.last_candidate_speech_at = max(session.last_candidate_speech_at, now)
                 words = normalize_words(text)
                 if words:
                     session.recent_candidate_utterances.append((now, set(words), " ".join(words)))
                     if mode == "interview":
                         self._retract_late_interviewer_echo(session, now, words)
-            elif speaker == "Interviewer":
-                session.last_interviewer_utterance = (monotonic(), text)
+            elif interview_turn and not non_question and not recent_short_interruption:
+                session.last_interviewer_utterance = (now, text)
             append_coalesced_turn(self._history, speaker, text)
             self._log_turn("You" if speaker == "Candidate" else speaker, text)
             if mode == "interview":
@@ -647,10 +695,10 @@ class AiCompanionService:
                     groq_model=session.settings.get("groq_chat_model", "openai/gpt-oss-20b"),
                 )
             self.on_transcript_update(list(self._history))
-        if (text and speaker == "Interviewer" and mode == "interview"
+        if (interview_turn and not non_question and not recent_short_interruption
                 and session.settings["trigger_mode"] == "auto" and not session.awaiting_manual):
             self._request_answer(session)
-        elif self._answer is None:
+        elif self._answer is None and not session.awaiting_manual:
             self.on_status_change(tr("Listening…"))
 
     def _retract_late_interviewer_echo(self, session, now, candidate_words):
@@ -718,6 +766,7 @@ class AiCompanionService:
             self._session.awaiting_manual = False
             self._session.recent_candidate_utterances.clear()
             self._session.last_interviewer_utterance = None
+            self._session.last_candidate_speech_at = float("-inf")
             for listener in self._session.listeners.values():
                 listener.clear()
             if self.ready:
@@ -750,7 +799,8 @@ class AiCompanionService:
             return
         session.settings["ai_mode"] = mode
         memory = self._memory.prompt_context(len(self._history)) if mode == "interview" else ""
-        prompt = build_system_prompt(self.budget, context, settings["answer_style"], mode=mode, session_memory=memory)
+        prompt = build_system_prompt(self.budget, context, settings["answer_style"], mode=mode,
+                                     session_memory=memory, **_prompt_options(settings))
         self._queue_answer(settings, session.keys, cli, prompt, list(self._history))
 
     def refine_last_answer(self, mode):
@@ -772,7 +822,7 @@ class AiCompanionService:
             return
         memory = self._memory.prompt_context(len(self._history)) if settings["ai_mode"] == "interview" else ""
         prompt, history = build_refine_prompt(mode, previous, self.budget, context, settings["ai_mode"],
-                                              session_memory=memory)
+                                              session_memory=memory, **_prompt_options(settings))
         self._queue_answer(settings, keys, cli, prompt, history,
                            style="technical" if mode == "deeper" else "concise")
 
@@ -824,6 +874,7 @@ class AiCompanionService:
         except ValueError as error:
             self.on_status_change(str(error))
             return
+        options = _prompt_options(settings)
         self._capture_pending = True
         self.on_status_change(tr("Capturing screen for AI…"))
 
@@ -845,7 +896,7 @@ class AiCompanionService:
             if cli is None or cli.supports_vision:
                 image = compress_screen_image(png) if cli is None else (png, "image/png")
                 prompt, history = build_screen_prompt(self.budget, context, settings["answer_style"], mode,
-                                                      session_memory=memory)
+                                                      session_memory=memory, **options)
                 self._queue_answer(settings, keys, cli, prompt, history, image=image)
                 return
 
@@ -856,14 +907,15 @@ class AiCompanionService:
                     return GLib.SOURCE_REMOVE
                 if len("".join(screen_text.split())) >= 12:
                     prompt, history = build_screen_ocr_prompt(
-                        screen_text, self.budget, context, settings["answer_style"], mode, session_memory=memory
+                        screen_text, self.budget, context, settings["answer_style"], mode,
+                        session_memory=memory, **options
                     )
                     self._queue_answer(settings, keys, cli, prompt, history, image=None)
                 elif keys.get("gemini_api_key"):
                     self.on_status_change(tr("Using Gemini vision for screen image…"))
                     image = compress_screen_image(png)
                     prompt, history = build_screen_prompt(self.budget, context, settings["answer_style"], mode,
-                                                          session_memory=memory)
+                                                          session_memory=memory, **options)
                     self._queue_answer(settings, keys, None, prompt, history, image=image)
                 else:
                     self.on_status_change(
@@ -899,7 +951,7 @@ class AiCompanionService:
                             image_png_bytes=answer.image_png, image_mime_type=answer.image_mime_type,
                             max_tokens=answer_max_tokens(answer.mode, answer.style, answer.image_png is not None),
                         )
-                        self._consume_answer(session, answer, stream, False, "", MAX_HUD_CHARS, monotonic())
+                        self._consume_answer(session, answer, stream)
                     else:
                         key = answer.keys["gemini_api_key"]
                         if key != gemini_key:
@@ -917,12 +969,10 @@ class AiCompanionService:
             providers.append(("fallback", answer.fallback_gemini_model))
         if answer.groq_fallback_enabled and answer.image_png is None:
             providers.append(("groq", answer.groq_chat_model))
-        published_any = False
         max_tokens = answer_max_tokens(answer.mode, answer.style, answer.image_png is not None)
         for index, (provider, model) in enumerate(providers):
             if answer.cancelled.is_set() or session.stopped.is_set():
                 return
-            pending, remaining, last_sent = "", MAX_HUD_CHARS, monotonic()
             if provider != "primary":
                 message = tr("Switched to Groq backup model…") if provider == "groq" else tr("Switched to fallback model…")
                 self._post(session, self._fallback_status, answer, message)
@@ -931,7 +981,7 @@ class AiCompanionService:
                     with GroqChatClient(answer.keys["groq_api_key"], on_usage=self.record_usage) as groq:
                         stream = groq.stream_answer(groq_messages(answer.prompt, answer.history_snapshot), model,
                                                     answer.cancelled, max_tokens=max_tokens)
-                        published_any = self._consume_answer(session, answer, stream, published_any, pending, remaining, last_sent)
+                        self._consume_answer(session, answer, stream)
                 else:
                     if answer.image_png is None:
                         stream = gemini.stream_answer(answer.prompt, answer.contents, model, answer.cancelled,
@@ -940,7 +990,7 @@ class AiCompanionService:
                         stream = gemini.stream_answer(answer.prompt, answer.contents, model, answer.cancelled,
                                                       image_png_bytes=answer.image_png, max_tokens=max_tokens,
                                                       image_mime_type=answer.image_mime_type)
-                    published_any = self._consume_answer(session, answer, stream, published_any, pending, remaining, last_sent)
+                    self._consume_answer(session, answer, stream)
                 return
             except AiError as error:
                 if answer.cancelled.is_set() or session.stopped.is_set():
@@ -952,31 +1002,42 @@ class AiCompanionService:
         if self._answer is answer and not answer.cancelled.is_set():
             self.on_status_change(message)
 
-    def _consume_answer(self, session, answer, stream, published_any, pending, remaining, last_sent):
+    def _consume_answer(self, session, answer, stream):
+        published_any = False
+        pending, remaining, last_sent = "", MAX_HUD_CHARS, monotonic()
         try:
             for text in stream:
                 if answer.cancelled.is_set() or session.stopped.is_set():
-                    return published_any
+                    return
                 encoded = text.encode("utf-16-le", errors="replace")[:remaining * 2]
                 text = encoded.decode("utf-16-le", errors="ignore")
                 pending += text
                 remaining -= len(encoded) // 2
                 now = monotonic()
-                if pending and ("\n" in text or now - last_sent >= 0.05):
+                if not published_any:
+                    opening = _answer_opening(pending)
+                    if opening is not None:
+                        self._post(session, self._publish, answer, opening, False)
+                        published_any = True
+                        pending, last_sent = "", now
+                elif pending and ("\n" in text or now - last_sent >= 0.05):
                     self._post(session, self._publish, answer, pending, False)
-                    published_any = True
                     pending, last_sent = "", now
                 if remaining == 0:
                     break
-            if not answer.cancelled.is_set() and not session.stopped.is_set():
-                self._post(session, self._publish, answer, pending, True)
-                published_any = True
+            if answer.cancelled.is_set() or session.stopped.is_set():
+                return
+            if not published_any:
+                pending = _answer_opening(pending, final=True)
+                if pending is None:
+                    message = "The answer CLI returned no text." if answer.cli else "Gemini returned no answer."
+                    raise AiError(tr(message), retryable=True)
+            self._post(session, self._publish, answer, pending, True)
         except AiError as error:
             error.published_any = published_any
             raise
         finally:
             stream.close()
-        return published_any
 
     def _publish(self, session, answer, chunk, final):
         if self._answer is not answer:

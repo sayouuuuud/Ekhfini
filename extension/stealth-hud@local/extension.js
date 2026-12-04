@@ -40,7 +40,8 @@ class VoiceFollowHud extends TeleprompterHud {
                 stream_id: this._stream.id,
                 top_line: this._line,
                 last_top_line: Math.max(0, this._lines.length - next.budget.max_visible_lines),
-                words_on_line: line ? line.split(/\s+/).length : 0,
+                cue_lines: this._questionCueLines,
+                words_on_line: this._line < this._questionCueLines || !line ? 0 : line.split(/\s+/).length,
             }};
         }
         super._publishBudget(next, debounce);

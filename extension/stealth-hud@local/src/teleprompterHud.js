@@ -6,7 +6,7 @@ import St from 'gi://St';
 
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
-import {answerLineMarkup, openingLength, wrapMarkup} from './answerMarkup.js';
+import {answerLineMarkup, openingLength, splitQuestionCue, wrapMarkup} from './answerMarkup.js';
 import {expandPath, MAX_TEXT, normalizeLayout} from './phase3Config.js';
 import {FONT_FAMILY, textDimensions, wrapText} from './viewportBudget.js';
 
@@ -238,11 +238,11 @@ export class TeleprompterHud {
         return true;
     }
 
-    _formatLineMarkup(line, absLine, opening, highlights) {
+    _formatLineMarkup(line, absLine, opening, highlights, questionCue) {
         const progress = this._readProgress;
         const readWords = !progress || absLine > progress.line ? 0 :
             absLine === progress.line ? progress.words : Infinity;
-        return answerLineMarkup(line, opening, readWords, highlights);
+        return answerLineMarkup(line, opening, readWords, highlights, questionCue);
     }
 
     navigate(action) {
@@ -433,30 +433,37 @@ export class TeleprompterHud {
         this._movePill.set_position(Math.floor((moveWidth - this._movePill.width) / 2),
             Math.floor((moveHeight - this._movePill.height) / 2));
         const card = this._override ?? this._cards[this._index] ?? {title: '', body: ''};
-        const body = card.body.replace(/^[ \t]*[-*] +/gm, '• ');
-        const highlights = this._mode === 'stream' && layout.highlight_keywords;
+        const text = card.body.replace(/^[ \t]*[-*] +/gm, '• ');
+        const stream = this._mode === 'stream';
+        const highlights = stream && layout.highlight_keywords;
+        const {cue, answer} = stream ? splitQuestionCue(text) : {cue: '', answer: text};
         const titleLines = wrapText(context, size.font, size.textWidth, card.title);
-        const opening = highlights ? openingLength(body) : 0;
-        const bodyLines = wrapText(context, size.font, size.textWidth, body,
-            opening ? wrapMarkup(body, opening) : null);
-        this._lines = [...titleLines, ...bodyLines];
+        const cueLines = cue ? wrapText(context, size.font, size.textWidth, cue,
+            answerLineMarkup(cue, 0, 0, false, true)) : [];
+        this._questionCueLines = cueLines.length;
+        const opening = highlights ? openingLength(answer) : 0;
+        const bodyLines = wrapText(context, size.font, size.textWidth, answer,
+            opening ? wrapMarkup(answer, opening) : null);
+        this._lines = [...titleLines, ...cueLines, ...bodyLines];
         let offset = 0;
         const openings = bodyLines.map(line => {
-            const start = body.indexOf(line, offset);
+            const start = answer.indexOf(line, offset);
             offset = start + line.length;
             return clamp(opening - start, 0, line.length);
         });
         const rows = size.budget.max_visible_lines;
         const last = Math.max(0, this._lines.length - rows);
-        this._line = follow ? last : clamp(this._line, 0, last);
+        this._line = follow && (!cueLines.length || this._line > 0) ? last : clamp(this._line, 0, last);
         this._text.destroy_all_children();
         for (const [index, line] of this._lines.slice(this._line, this._line + rows).entries()) {
             const actor = new Clutter.Text({text: line, color: INK, single_line_mode: true});
             actor.set_font_description(size.font);
             const absLine = this._line + index;
-            const bodyIndex = absLine - titleLines.length;
+            const cueIndex = absLine - titleLines.length;
+            const bodyIndex = cueIndex - cueLines.length;
+            const questionCue = cueIndex >= 0 && bodyIndex < 0;
             const markup = this._formatLineMarkup(line, absLine, openings[bodyIndex] ?? 0,
-                highlights && bodyIndex >= 0);
+                highlights && bodyIndex >= 0, questionCue);
             if (markup !== null)
                 actor.set_markup(markup);
             actor.set_position(0, index * size.lineHeight);

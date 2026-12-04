@@ -2,6 +2,7 @@ import GLib from 'gi://GLib';
 
 const DIM_HEX = '#7c8899';
 const BRIGHT_HEX = '#f5f7fa';
+const CUE_HEX = '#a7f3d0';
 const OPENING_HEX = '#bae6fd';
 const TERM_HEX = '#fcd34d';
 const TERM = /\bO\((?:[^()\n]|\([^()\n]+\))+\)|(?<![\p{L}\p{N}_])\p{Nd}+(?:[.٫]\p{Nd}+)?(?:[ \t]?(?:ms|kHz|GB|MB)\b|[%٪])?|\b(?:ms|kHz|GB|MB|Wayland|PipeWire|[A-Z]{2,}[0-9]*|[A-Za-z][a-z]+[A-Z][A-Za-z0-9]*)\b/gu;
@@ -16,7 +17,17 @@ export function wrapMarkup(text, opening) {
     return `<span weight="semibold">${escape(text.slice(0, opening))}</span>${escape(text.slice(opening))}`;
 }
 
-export function answerLineMarkup(line, opening, readWords, highlights) {
+export function splitQuestionCue(text) {
+    if (!text.startsWith('Q: '))
+        return {cue: '', answer: text};
+    const end = text.indexOf('\n');
+    return end === -1 ? {cue: text, answer: ''} :
+        {cue: text.slice(0, end), answer: text.slice(end + 1)};
+}
+
+export function answerLineMarkup(line, opening, readWords, highlights, questionCue = false) {
+    if (questionCue)
+        return `<span foreground="${CUE_HEX}" style="italic">${escape(line)}</span>`;
     const words = readWords ? [...line.matchAll(/\S+\s*/g)] : [];
     const lastRead = words[Math.min(readWords, words.length) - 1];
     let offset = lastRead ? lastRead.index + lastRead[0].length : 0;

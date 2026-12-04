@@ -19,16 +19,20 @@ from gi.repository import GLib
 from stealth_hud_ui.ai_audio import pcm_to_wav_bytes
 from stealth_hud_ui.ai_backends import CliStreamClient, list_backend_models
 from stealth_hud_ui.ai_clients import AiError, GeminiStreamClient, GroqChatClient, GroqSttClient
-from stealth_hud_ui.ai_companion import AiCompanionService
-from stealth_hud_ui.ai_memory import InterviewMemory, append_coalesced_turn
+from stealth_hud_ui.ai_companion import AiCompanionService, _Session
+from stealth_hud_ui.ai_memory import MAX_SUMMARY_CHARS, InterviewMemory, _complete_summary, append_coalesced_turn
 from stealth_hud_ui.ai_preflight import _probe_audio, run_preflight
 from stealth_hud_ui.ai_prompts import (
-    REFINE_MODES, build_refine_prompt, build_screen_ocr_prompt, build_screen_prompt, build_system_prompt,
-    gemini_contents, groq_messages, interview_context, is_backchannel, is_candidate_echo, normalize_words,
+    REFINE_MODES, answer_max_tokens, build_refine_prompt, build_screen_ocr_prompt, build_screen_prompt,
+    build_system_prompt, context_budget_status, gemini_contents, groq_messages, interview_context, is_backchannel,
+    interview_context_sections, is_candidate_echo, is_non_question_turn, normalize_words,
 )
-from stealth_hud_ui.ai_secrets import AiStore, DEFAULT_AI_SETTINGS, MAX_CONTEXT, active_cli_model
+from stealth_hud_ui.ai_secrets import (
+    MAX_GROQ_CONTEXT, MAX_PROFILE_CHARS, MAX_ROLE_NOTES_CHARS, AiStore, DEFAULT_AI_SETTINGS, active_cli_model,
+)
 from stealth_hud_ui.ai_transcript import generate_review_text
 from stealth_hud_ui.ai_vision import extract_screen_text
+from stealth_hud_ui.voice_scroll import TranscriptWordFollower
 
 
 class ArabicAndRefineTests(unittest.TestCase):
@@ -301,6 +305,26 @@ print('hello')
             with self.assertRaises(AiError):
                 CliStreamClient({**settings, "cli_command_template": command})._command(values)
 
+    def test_antigravity_sends_large_unicode_prompt_over_stdin_without_truncating(self):
+        settings = {**DEFAULT_AI_SETTINGS, "answer_backend": "antigravity_cli"}
+        profile = "س" * 48_000
+        role = "ص" * 32_000
+        prompt = build_system_prompt({}, f"<candidate_evidence>\n{profile}\n</candidate_evidence>\n"
+                                    f"<role_and_strategy_notes>\n{role}\n</role_and_strategy_notes>")
+        with patch("stealth_hud_ui.ai_backends._resolve_binary", return_value="/bin/agy"), patch.object(
+                CliStreamClient, "check_ready"), patch.object(CliStreamClient, "_run",
+                    return_value=(chunk for chunk in ['{"event":"step_update","step_update":{"text_delta":"Answer"}}\n'])
+                ) as run:
+            self.assertEqual(CliStreamClient(settings).generate_text(prompt, "Question"), "Answer")
+            command, payload, _ = run.call_args.args
+            self.assertIn("--input-format", command)
+            self.assertFalse(any(arg.startswith("--print") for arg in command))
+            self.assertTrue(all(len(arg) < 200 for arg in command))
+            content = json.loads(payload)["message"]["content"]
+            self.assertIn(profile, content)
+            self.assertIn(role, content)
+            self.assertIn("Question", content)
+
     def test_antigravity_requires_its_official_deny_rules(self):
         settings = {**DEFAULT_AI_SETTINGS, "answer_backend": "antigravity_cli"}
         with TemporaryDirectory() as directory, patch("stealth_hud_ui.ai_backends.Path.home",
@@ -506,38 +530,55 @@ class PreflightTests(unittest.TestCase):
 
 
 class ContextFilesTests(unittest.TestCase):
-    def test_profile_and_job_guide_files_combine_within_budget_and_validate_on_start(self):
+    def test_full_profile_and_role_files_remain_in_separate_layers(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            profile = root / "profile.md"
-            job = root / "job.md"
-            profile.write_text("# Profile\nBuilt distributed cache service.\n" + ("P" * 16000), encoding="utf-8")
-            job.write_text("# Backend Role\nFocus on caching trade-offs; open to other projects.\n" + ("J" * 16000),
-                           encoding="utf-8")
-
+            profile, role = root / "profile.md", root / "role.md"
+            profile_text = "P" * 24999 + "\n"
+            role_text = "R" * 17999 + "\n"
+            profile.write_text(profile_text, encoding="utf-8")
+            role.write_text(role_text, encoding="utf-8")
             store = AiStore(root / "cfg")
-            only_profile = store.save_settings({"context_file": str(profile), "interview_context": "Inline note"})
-            plain = interview_context(only_profile)
-            self.assertIn("Built distributed cache service.", plain)
-            self.assertIn("Inline note", plain)
-            self.assertNotIn("[Target Job Description", plain)
+            settings = store.save_settings({
+                "context_file": str(profile), "role_notes_file": str(role), "interview_context": "Inline note",
+            })
+            expected = (
+                f"<candidate_evidence>\n{profile_text}\n</candidate_evidence>\n\n"
+                f"<role_and_strategy_notes>\n{role_text}\n\nInline note\n</role_and_strategy_notes>"
+            )
+            self.assertEqual(interview_context(settings), expected)
+            self.assertIn(expected, build_system_prompt({}, interview_context(settings)))
+            status = context_budget_status(settings)
+            self.assertEqual(status["profile_len"], 25000)
+            self.assertEqual(status["role_len"], 18000 + 2 + len("Inline note"))
+            self.assertFalse(status["profile_truncated"])
+            self.assertFalse(status["role_truncated"])
 
-            only_job = store.save_settings({"context_file": None, "interview_context": "", "job_context_file": str(job)})
-            job_only = interview_context(only_job)
-            self.assertIn("[Target Job Description & Non-Restrictive Interview Guide]", job_only)
-            self.assertIn("helpful guidance rather than rigid restrictions", job_only)
-            self.assertLessEqual(len(job_only), MAX_CONTEXT)
+            profile.write_text("P" * (MAX_PROFILE_CHARS + 3), encoding="utf-8")
+            role.write_text("R" * (MAX_ROLE_NOTES_CHARS + 7), encoding="utf-8")
+            status = context_budget_status(settings)
+            self.assertEqual(status["profile_len"], MAX_PROFILE_CHARS + 3)
+            self.assertEqual(status["role_len"], MAX_ROLE_NOTES_CHARS + 7 + 2 + len("Inline note"))
+            self.assertTrue(status["profile_truncated"])
+            self.assertTrue(status["role_truncated"])
+            sections = interview_context_sections(settings)
+            self.assertLessEqual(len(sections["profile_text"]), MAX_PROFILE_CHARS)
+            self.assertLessEqual(len(sections["role_notes_text"]), MAX_ROLE_NOTES_CHARS)
+            self.assertTrue(sections["role_notes_text"].endswith("Inline note"))
 
-            both = store.save_settings({"context_file": str(profile), "job_context_file": str(job)})
-            combined = interview_context(both)
-            self.assertIn("[Candidate Profile, Background & Projects]", combined)
-            self.assertIn("Built distributed cache service.", combined)
-            self.assertIn("[Target Job Description & Non-Restrictive Interview Guide]", combined)
-            self.assertIn("Focus on caching trade-offs", combined)
-            self.assertLessEqual(len(combined), MAX_CONTEXT)
-
-            # Invalid/missing job_context_file stops session start cleanly with status message.
-            job.unlink()
+    def test_legacy_role_path_migrates_and_missing_file_blocks_start(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            role = root / "role.md"
+            role.write_text("Role details </role_and_strategy_notes>.", encoding="utf-8")
+            store = AiStore(root / "cfg")
+            store.directory.mkdir()
+            store.settings_path.write_text(json.dumps({"job_context_file": str(role)}), encoding="utf-8")
+            settings = store.load_settings()
+            self.assertEqual(settings["role_notes_file"], str(role))
+            self.assertEqual(interview_context(settings),
+                             "<role_and_strategy_notes>\nRole details &lt;/role_and_strategy_notes&gt;.\n</role_and_strategy_notes>")
+            role.unlink()
             store.save_secrets("gsk_test", "gemini_test")
             statuses = []
             service = AiCompanionService(Mock(connected=True), store, statuses.append, Mock())
@@ -545,6 +586,140 @@ class ContextFilesTests(unittest.TestCase):
             service.start()
             self.assertFalse(service.running)
             self.assertEqual(statuses, ["The selected context file was not found."])
+            self.assertIsNone(store.save_settings({"role_notes_file": None})["role_notes_file"])
+            self.assertIsNone(store.load_settings()["role_notes_file"])
+
+    def test_groq_caps_only_context_and_preserves_layer_one_and_memory(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            profile, role = root / "profile.md", root / "role.md"
+            profile.write_text("<A>&" * 10000, encoding="utf-8")
+            role.write_text("role " * 5000, encoding="utf-8")
+            context = interview_context({"context_file": str(profile), "role_notes_file": str(role)})
+            system = build_system_prompt({}, context, "cues", session_memory="Memory content.")
+            history = [{"speaker": "Interviewer", "text": "How did you verify?"}]
+            groq_system = groq_messages(system, history)[0]["content"]
+            self.assertGreater(len(system), MAX_GROQ_CONTEXT)
+            self.assertLessEqual(len(groq_system), MAX_GROQ_CONTEXT)
+            self.assertEqual(groq_system.split("<candidate_evidence>\n", 1)[0],
+                             system.split("<candidate_evidence>\n", 1)[0])
+            self.assertEqual(groq_system.split("</role_and_strategy_notes>")[-1],
+                             system.split("</role_and_strategy_notes>")[-1])
+            self.assertIn("&lt;A&gt;&amp;", groq_system)
+            self.assertIn("<role_and_strategy_notes>\nrole", groq_system)
+            self.assertNotRegex(groq_system, r"&(?:[a-z]*)\n</candidate_evidence>")
+
+
+class LiveInterviewReliabilityTests(unittest.TestCase):
+    def setUp(self):
+        work = TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        store = AiStore(work.name)
+        self.service = AiCompanionService(Mock(connected=True), store, Mock(), Mock())
+        self.session = _Session(store.load_settings(), {})
+        self.service.current_stream_id = "old-stream"
+        self.service.current_stream_text = "The last valid answer."
+        self.service._session = self.session
+        self.addCleanup(self.service.shutdown)
+
+    def test_recruiter_acknowledgments_leave_existing_answer_alone(self):
+        fillers = [
+            "Certainly.", "Noted.", "Understood.", "Thank you for explaining.",
+            "Thank you for outlining your approach.", "Glad to hear that.",
+            "Certainly, take your time.", "Before starting the interview, please note...",
+            "Please say save interview",
+        ]
+        with patch.object(self.service, "_request_answer") as request:
+            for text in fillers:
+                with self.subTest(text=text):
+                    self.assertTrue(is_non_question_turn(text))
+                    self.service._heard(self.session, 0, "Interviewer", text, None)
+            request.assert_not_called()
+        self.service.bus.call.assert_not_called()
+        self.assertEqual(self.service.current_stream_text, "The last valid answer.")
+        self.assertIn("Before starting the interview", self.service._history[-1]["text"])
+
+    def test_real_questions_and_manual_answer_still_trigger(self):
+        short = "What is the goal"
+        with patch.object(self.service, "_request_answer") as request, patch(
+                "stealth_hud_ui.ai_companion.monotonic", return_value=100.0):
+            self.session.last_candidate_speech_at = 98
+            self.service._heard(self.session, 0, "Interviewer", short, None)
+            request.assert_not_called()
+            self.session.awaiting_manual = True
+            self.service._answer_requested(self.session, 0, self.session.manual_id)
+            request.assert_called_once_with(self.session)
+            request.reset_mock()
+            for question in ("How would you check whether mistakes decreased...",
+                             "If one reviewer says a lesson has a serious mistake...",
+                             "Certainly, can you share an example",
+                             "Take your time, what changed؟"):
+                self.assertFalse(is_non_question_turn(question))
+                self.service._heard(self.session, 0, "Interviewer", question, None)
+            self.assertEqual(request.call_count, 4)
+
+    def test_live_prompt_rules_language_and_limits(self):
+        prompt = build_system_prompt({}, "", "cues")
+        for rule in (
+            "PRECEDENCE RULE (CRITICAL):",
+            "ANSWER QUALITY FORMULA (3 BEATS):",
+            "Closing Verification or Impact Check (MANDATORY):",
+            'FORBIDDEN HARD-TO-PRONOUNCE JARGON: Never use "deprecate", "superseded", "downstream"',
+            "Q: <ultra-simple 5 to 9 word plain-English summary",
+            "output exactly 3 short speakable lines (6 to 12 words each, one idea per line, no bullet symbols)",
+        ):
+            self.assertIn(rule, prompt)
+        arabic = build_system_prompt({}, "", english_level="natural_c1", simplifier_language="ar")
+        self.assertIn("Q: <شرح فائق الاختصار لمعنى السؤال بالعامية المصرية البسيطة في 5 إلى 9 كلمات فقط>", arabic)
+        self.assertNotIn("FORBIDDEN HARD-TO-PRONOUNCE JARGON", arabic)
+        self.assertNotIn("QUESTION SIMPLIFIER LINE", build_system_prompt({}, "", show_question_simplifier=False))
+        self.assertNotIn("QUESTION SIMPLIFIER LINE", build_system_prompt({}, "", mode="assessment"))
+        self.assertEqual([answer_max_tokens("interview", style, False)
+                          for style in ("concise", "cues", "star", "technical")], [260, 260, 380, 380])
+        self.assertEqual(answer_max_tokens("interview", "concise", True), 450)
+
+    def test_prefix_is_stripped_and_cancelled_stub_leaves_previous_answer(self):
+        for chunks, expected in (
+            (["Cand", "idate:", " I'd check the rubric first."], "I'd check the rubric first."),
+            (["Q: What did I check?\nAssis", "tant:", " I'd check the rubric first."],
+             "Q: What did I check?\nI'd check the rubric first."),
+        ):
+            with self.subTest(chunks=chunks), patch.object(self.service, "_post") as post:
+                answer = Mock(cancelled=Event())
+                self.service._consume_answer(self.session, answer, (chunk for chunk in chunks))
+                self.assertEqual("".join(call.args[3] for call in post.call_args_list), expected)
+                self.assertTrue(post.call_args.args[4])
+        with patch.object(self.service, "_post") as post:
+            answer = Mock(cancelled=Event())
+
+            def cancelled():
+                yield "Candidate: I'"
+                answer.cancelled.set()
+
+            self.service._consume_answer(self.session, answer, cancelled())
+            post.assert_not_called()
+        with patch.object(self.service, "_post") as post:
+            with self.assertRaises(AiError):
+                self.service._consume_answer(self.session, Mock(cancelled=Event()),
+                                             (chunk for chunk in ["Q: What happened?\nI'"]))
+            post.assert_not_called()
+        self.service.bus.call.assert_not_called()
+        self.assertEqual(self.service.current_stream_text, "The last valid answer.")
+
+    def test_voice_follow_skips_cue_words_but_keeps_physical_line_numbers(self):
+        follower = TranscriptWordFollower()
+        live = {"stream_id": "test", "top_line": 0, "last_top_line": 3, "cue_lines": 2}
+        vocab = follower.update("test", "Q: What does verification measure?\nI check the rubric first.", 70, 2, live)
+        self.assertNotIn("verification", vocab)
+        self.assertNotIn("q", vocab)
+        self.assertIn(("progress", 2, 1), follower.on_spoken_words(["I"]))
+        self.assertIn(("progress", 2, 2), follower.on_spoken_words(["check"]))
+
+    def test_memory_keeps_only_completed_sentences_when_cut(self):
+        text = "### Heading\nI checked the rubric. We fixed the labels. The last unfinished"
+        self.assertEqual(_complete_summary(text), "### Heading\nI checked the rubric. We fixed the labels.")
+        first = "I checked the rubric. "
+        self.assertEqual(_complete_summary(first + "x" * MAX_SUMMARY_CHARS + "."), first.rstrip())
 
 
 class LiveMemoryTests(unittest.TestCase):
@@ -660,7 +835,6 @@ class LiveMemoryTests(unittest.TestCase):
             store.save_settings({"answer_backend": "custom_cli", "cli_command_template": "/bin/cat"})
             service = AiCompanionService(Mock(connected=True), store, Mock(), Mock())
             service.budget = {"budget": {"max_visible_lines": 2}}
-            from stealth_hud_ui.ai_companion import _Session
             session = _Session(store.load_settings(), {"groq_api_key": "", "gemini_api_key": ""})
             service._session = session
             service._history = deque(maxlen=12)

@@ -1,22 +1,25 @@
 """GTK controls for the opt-in AI Companion session."""
+from pathlib import Path
 from threading import Thread
 
-from gi.repository import Adw, GLib, Gtk
+from gi.repository import Adw, Gio, GLib, Gtk
 
 from .ai_backends import CliStreamClient, DEFAULT_CLI_PRESETS, cached_backend_models, list_backend_models
 from .ai_clients import AiError, GeminiStreamClient, GroqSttClient
 from .ai_companion import AiCompanionService
 from .ai_preflight import run_preflight
-from .ai_prompts import REFINE_MODES
+from .ai_prompts import REFINE_MODES, context_budget_status
 from .ai_secrets import (
     AI_MODES, ANSWER_BACKENDS, ANSWER_STYLES, AiStore, DEFAULT_AI_SETTINGS, DEFAULT_KEYS,
-    MAX_CONTEXT, active_cli_model, read_context_file, valid_key, valid_model,
+    ENGLISH_LEVELS, MAX_PROFILE_CHARS, MAX_ROLE_NOTES_CHARS, SIMPLIFIER_LANGUAGES,
+    active_cli_model, valid_key, valid_model,
 )
 from .language import tr
 from .widgets import button, button_row, choices, choose_file, group, spin, toggle
 
 STT_MODELS = ("whisper-large-v3-turbo", "whisper-large-v3")
 TRIGGER_MODES = ("auto", "manual")
+ANSWER_STYLE_LABELS = ("Speakable Cues (3 Lines)", "Concise Spoken", "STAR (Behavioral)", "Technical Deep Dive")
 
 
 class AiPage(Adw.PreferencesPage):
@@ -33,6 +36,8 @@ class AiPage(Adw.PreferencesPage):
         self._fallback_model_options = ["", *cached_backend_models("api"), "__custom__"]
         self._quota_timer = 0
         self._loading = True
+        self._context_monitors = []
+        self._context_counts = None
 
         live = group(self, tr("Live AI Companion"),
                      tr("Audio from the selected sources goes to Groq for transcription. "
@@ -136,8 +141,16 @@ class AiPage(Adw.PreferencesPage):
         self.groq_fallback = toggle(models, tr("Use Groq Backup on Rate Limit"),
                                     lambda value: self._save_setting("groq_fallback_enabled", value))
         self.answer_style = choices(models, tr("Answer Style"),
-                                    (tr("Concise (Bullets)"), tr("STAR (Behavioral)"), tr("Technical Deep Dive")),
+                                    tuple(map(tr, ANSWER_STYLE_LABELS)),
                                     lambda index: self._choose("answer_style", ANSWER_STYLES, index))
+        self.english_level = choices(models, tr("English Level"),
+                                     (tr("B1/B2 Plain Spoken"), tr("Natural C1")),
+                                     lambda index: self._choose("english_level", ENGLISH_LEVELS, index))
+        self.show_question_simplifier = toggle(models, tr("Show 1-Line Question Simplifier"),
+                                               self._question_simplifier_changed)
+        self.simplifier_language = choices(models, tr("Simplifier Language"),
+                                            (tr("English"), tr("Arabic")),
+                                            lambda index: self._choose("simplifier_language", SIMPLIFIER_LANGUAGES, index))
         self.groq_model = choices(models, tr("Groq STT Model"), STT_MODELS,
                                   lambda index: self._choose("groq_stt_model", STT_MODELS, index))
         self.trigger = choices(models, tr("Trigger Mode"),
@@ -154,15 +167,18 @@ class AiPage(Adw.PreferencesPage):
         self.reading_wpm = spin(models, tr("Reading Speed (WPM)"), 90, 220, 1,
                                 lambda value: self._save_setting("reading_wpm", int(value)))
 
-        context = group(self, tr("Interview Context (Profile & Job Guide)"))
+        context = group(self, tr("Interview Context"))
         self.context_file_row, self.clear_context_file = self._add_context_file_row(
-            context, "context_file", tr("Candidate Profile & Projects (.md / .txt)"),
-            tr("Choose Profile & Projects File"))
-        self.job_context_file_row, self.clear_job_context_file = self._add_context_file_row(
-            context, "job_context_file", tr("Job Description & Guide (.md / .txt)"),
-            tr("Choose Job Description & Guide File"))
-        self.context = self._text_area(context, tr("Additional Profile Notes"), 100)
-        button_row(context, tr("Extra Personal or Project Notes"), tr("Save Context"), self._save_context)
+            context, "context_file", tr("Candidate Profile / CV (.md / .txt)"),
+            tr("Choose Candidate Profile File"))
+        self.role_notes_file_row, self.clear_role_notes_file = self._add_context_file_row(
+            context, "role_notes_file", tr("Role & Interview Notes (.md / .txt)"),
+            tr("Choose Role & Interview Notes File"))
+        self.context_budget = Adw.ActionRow(title=tr("Context Budget"), use_markup=False)
+        context.add(self.context_budget)
+        self.context = self._text_area(context, tr("Inline Role & Interview Notes"), 100)
+        self.context.get_buffer().connect("changed", lambda *_: self._update_context_budget())
+        button_row(context, tr("Inline Notes"), tr("Save Context"), self._save_context)
         self._load()
 
     @staticmethod
@@ -203,8 +219,8 @@ class AiPage(Adw.PreferencesPage):
             self._loading = True
             self.answer_style.set_selected(ANSWER_STYLES.index(style))
             self._loading = False
-            labels = (tr("Concise (Bullets)"), tr("STAR (Behavioral)"), tr("Technical Deep Dive"))
-            self.host.toast(tr("Answer style: {style}").format(style=labels[ANSWER_STYLES.index(style)]))
+            label = tr(ANSWER_STYLE_LABELS[ANSWER_STYLES.index(style)])
+            self.host.toast(tr("Answer style: {style}").format(style=label))
 
     def _load(self):
         try:
@@ -227,6 +243,10 @@ class AiPage(Adw.PreferencesPage):
         self.gemini_key.set_text(keys["gemini_api_key"])
         self.groq_fallback.set_active(settings["groq_fallback_enabled"])
         self.answer_style.set_selected(ANSWER_STYLES.index(settings["answer_style"]))
+        self.english_level.set_selected(ENGLISH_LEVELS.index(settings["english_level"]))
+        self.show_question_simplifier.set_active(settings["show_question_simplifier"])
+        self.simplifier_language.set_selected(SIMPLIFIER_LANGUAGES.index(settings["simplifier_language"]))
+        self.simplifier_language.set_sensitive(settings["show_question_simplifier"])
         self.groq_model.set_selected(STT_MODELS.index(settings["groq_stt_model"]))
         self.trigger.set_selected(TRIGGER_MODES.index(settings["trigger_mode"]))
         self.mic.set_active(settings["listen_user_mic"])
@@ -237,6 +257,7 @@ class AiPage(Adw.PreferencesPage):
         self.reading_wpm.set_sensitive(settings["voice_follow_enabled"])
         self.context.get_buffer().set_text(settings["interview_context"])
         self._refresh_context_files()
+        self._watch_context_files()
         self._loading = False
 
     def _keys(self):
@@ -260,6 +281,10 @@ class AiPage(Adw.PreferencesPage):
         mode = AI_MODES[index]
         if self._save_setting("ai_mode", mode) and not self._loading and self.service is not None:
             self.service.set_ai_mode(mode)
+
+    def _question_simplifier_changed(self, enabled):
+        self.simplifier_language.set_sensitive(enabled)
+        self._save_setting("show_question_simplifier", enabled)
 
     def _voice_follow_changed(self, enabled):
         self.reading_wpm.set_sensitive(enabled)
@@ -345,12 +370,17 @@ class AiPage(Adw.PreferencesPage):
             self.fallback_model.set_text(choice)
         self._refresh_backend_visibility()
 
-    def _save_context(self):
+    def _inline_context(self):
         buffer = self.context.get_buffer()
-        context = buffer.get_text(*buffer.get_bounds(), True).strip()
-        if len(context) > MAX_CONTEXT:
-            self.host.toast(tr("Interview context is limited to {count} characters.").format(count=MAX_CONTEXT))
+        return buffer.get_text(*buffer.get_bounds(), True)
+
+    def _save_context(self):
+        context = self._inline_context()
+        if len(context) > MAX_ROLE_NOTES_CHARS:
+            self.host.toast(tr("Interview context is limited to {count} characters.").format(
+                count=MAX_ROLE_NOTES_CHARS))
         elif self._save_setting("interview_context", context):
+            self._update_context_budget()
             self.host.toast(tr("Interview context saved."))
 
     def _add_context_file_row(self, container, key, title, chooser_title):
@@ -367,25 +397,68 @@ class AiPage(Adw.PreferencesPage):
     def _set_context_file(self, key, path):
         if self._save_setting(key, path):
             self._refresh_context_files()
+            self._watch_context_files()
+
+    def _watch_context_files(self):
+        for monitor in self._context_monitors:
+            monitor.cancel()
+        self._context_monitors = []
+        for key in ("context_file", "role_notes_file"):
+            if path := self._settings[key]:
+                try:
+                    monitor = Gio.File.new_for_path(str(Path(path).expanduser())).monitor_file(
+                        Gio.FileMonitorFlags.WATCH_MOVES, None)
+                except (GLib.Error, RuntimeError):
+                    continue
+                monitor.connect("changed", lambda *_: self._refresh_context_files())
+                self._context_monitors.append(monitor)
 
     def _refresh_context_files(self):
-        for key, row, clear_btn in (
-            ("context_file", self.context_file_row, self.clear_context_file),
-            ("job_context_file", self.job_context_file_row, self.clear_job_context_file),
+        try:
+            self._context_counts = context_budget_status(self._settings)
+            error = None
+        except ValueError as exc:
+            self._context_counts = None
+            error = str(exc)
+        for key, row, clear_btn, count_key in (
+            ("context_file", self.context_file_row, self.clear_context_file, "profile_len"),
+            ("role_notes_file", self.role_notes_file_row, self.clear_role_notes_file, "role_file_len"),
         ):
             path = self._settings[key]
             clear_btn.set_sensitive(path is not None)
             row.set_tooltip_text(path)
             if path is None:
                 subtitle = tr("No file selected")
+            elif self._context_counts is not None:
+                subtitle = tr("{path} · {count} characters").format(path=path, count=self._context_counts[count_key])
             else:
-                try:
-                    count = len(read_context_file(path))
-                except ValueError as error:
-                    subtitle = f"{path}\n{error}"
-                else:
-                    subtitle = tr("{path} · {count} characters loaded").format(path=path, count=count)
+                subtitle = path
             row.set_subtitle(subtitle)
+        if error:
+            self.context_budget.set_subtitle(error)
+            self.context_budget.add_css_class("warning")
+        else:
+            self._update_context_budget()
+
+    def _update_context_budget(self):
+        if self._context_counts is None:
+            return
+        counts = self._context_counts
+        inline_len = len(self._inline_context())
+        file_len = counts["role_file_len"]
+        role_len = file_len + inline_len + (2 if file_len and inline_len else 0)
+        profile_len = counts["profile_len"]
+        profile_budget = tr("Profile: {count} / {limit}").format(
+            count=f"{profile_len:,}", limit=f"{MAX_PROFILE_CHARS:,}")
+        role_budget = tr("Role Notes: {count} / {limit}").format(
+            count=f"{role_len:,}", limit=f"{MAX_ROLE_NOTES_CHARS:,}")
+        budget = f"{profile_budget} | {role_budget}"
+        if counts["profile_truncated"] or role_len > MAX_ROLE_NOTES_CHARS:
+            self.context_budget.add_css_class("warning")
+            budget += "\n" + tr("Context exceeds the limit. Only text within the listed limits is sent.")
+        else:
+            self.context_budget.remove_css_class("warning")
+        self.context_budget.set_subtitle(budget)
 
     def _backend_changed(self, index):
         if self._loading or index >= len(ANSWER_BACKENDS):
@@ -742,6 +815,9 @@ class AiPage(Adw.PreferencesPage):
 
     def shutdown(self):
         self._closed = True
+        for monitor in self._context_monitors:
+            monitor.cancel()
+        self._context_monitors.clear()
         if self._quota_timer:
             GLib.source_remove(self._quota_timer)
             self._quota_timer = 0

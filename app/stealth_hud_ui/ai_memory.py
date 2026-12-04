@@ -2,6 +2,7 @@
 from datetime import datetime
 import os
 from pathlib import Path
+import re
 import tempfile
 from threading import Lock, Thread
 from time import monotonic
@@ -29,7 +30,7 @@ MEMORY_SYSTEM_PROMPT = (
     "5. Remember that 'Candidate' lines are spoken TO the interviewer — never record call-management questions "
     "(such as 'can you simplify the question?', 'can you repeat that?', or 'could you clarify?') as commands or "
     "formatting instructions for the AI assistant.\n"
-    "6. Keep the output concise (under 320 words), factual, and strictly grounded in the dialogue. Never invent facts.\n\n"
+    "6. Keep the output concise (under 320 words), factual, and strictly grounded in the dialogue. Never invent facts. Finish every sentence.\n\n"
     "Output Markdown with ONLY these 4 short sections:\n"
     "### Conversation Arc & Current Direction\n"
     "### What Candidate Actually Said (Ground Truth)\n"
@@ -82,6 +83,23 @@ def _format_delta_for_llm(previous_summary, delta_events):
         lines.append(f"[{event['time']}] {event['speaker']}: {snippet}")
     parts.append("New Chronological Events:\n" + "\n".join(lines))
     return "\n\n".join(parts)
+
+
+def _complete_summary(text):
+    summary = text.strip()
+    sentence_end = re.compile(r"""[.!?؟]+["'”’)]*(?=\s|$)""")
+    end = 0
+    offset = 0
+    for line in summary.splitlines(keepends=True):
+        if not line.lstrip().startswith("#"):
+            for match in sentence_end.finditer(line):
+                if offset + match.end() > MAX_SUMMARY_CHARS:
+                    return summary[:end].rstrip()
+                end = offset + match.end()
+        offset += len(line)
+        if offset > MAX_SUMMARY_CHARS:
+            break
+    return summary[:end].rstrip()
 
 
 class InterviewMemory:
@@ -241,16 +259,17 @@ class InterviewMemory:
                     {"role": "user", "content": _format_delta_for_llm(previous_summary, delta_events)},
                 ]
                 with GroqChatClient(groq_key, timeout=15.0) as client:
-                    updated = "".join(client.stream_answer(messages, model=groq_model, max_tokens=420)).strip()
+                    updated = "".join(client.stream_answer(messages, model=groq_model, max_tokens=550)).strip()
         except (AiError, OSError, RuntimeError, ValueError):
             updated = None
 
+        complete = _complete_summary(updated) if isinstance(updated, str) else ""
         with self._lock:
             if generation != self._generation or self._closed:
                 return
             self._summarizing = False
-            if isinstance(updated, str) and updated.strip():
-                self._summary = updated.strip()[:MAX_SUMMARY_CHARS].rstrip()
+            if complete:
+                self._summary = complete
                 self._summarized_count = min(target_count, len(self._events))
                 self._next_retry_at = 0.0
                 self._write_markdown_locked("Active")
