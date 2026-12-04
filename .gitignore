@@ -4,3 +4,5 @@ __pycache__/
 *.log
 *.rpm
 *.zip
+# Optional host-local CLI preset overrides (not tracked in Git)
+app/stealth_hud_ui/ai_cli_local.py

@@ -264,6 +264,44 @@ time.sleep(8)
                 self.assertFalse(Path(launch.call_args.kwargs["cwd"]).exists())
                 self.assertTrue(ready.empty())
 
+    def test_binary_auto_discovery_and_manual_paths(self):
+        with TemporaryDirectory() as directory:
+            home = Path(directory)
+            local_bin = home / ".local" / "bin"
+            local_bin.mkdir(parents=True)
+            agy_bin = local_bin / "agy"
+            agy_bin.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+            agy_bin.chmod(0o755)
+            custom_dir = home / "tools"
+            custom_dir.mkdir()
+            manual_bin = custom_dir / "my-cli"
+            manual_bin.write_text("#!/bin/sh\necho custom\n", encoding="utf-8")
+            manual_bin.chmod(0o755)
+
+            with patch.dict("os.environ", {"HOME": str(home), "PATH": "/usr/bin:/bin"}), patch(
+                    "stealth_hud_ui.ai_backends.LOCAL_CLI_PRESETS", {}), patch(
+                    "stealth_hud_ui.ai_backends.Path.home", return_value=home):
+                cli = CliStreamClient({**DEFAULT_AI_SETTINGS, "answer_backend": "antigravity_cli"})
+                self.assertTrue(cli.available)
+                self.assertEqual(cli.executable, str(agy_bin))
+
+                tilde_cli = CliStreamClient({**DEFAULT_AI_SETTINGS, "answer_backend": "custom_cli",
+                                             "cli_command_template": "~/tools/my-cli --flag"})
+                self.assertTrue(tilde_cli.available)
+                self.assertEqual(tilde_cli.executable, str(manual_bin))
+
+                abs_cli = CliStreamClient({**DEFAULT_AI_SETTINGS, "answer_backend": "custom_cli",
+                                           "cli_command_template": f"{manual_bin} --flag"})
+                self.assertTrue(abs_cli.available)
+                self.assertEqual(abs_cli.executable, str(manual_bin))
+
+                missing_cli = CliStreamClient({**DEFAULT_AI_SETTINGS, "answer_backend": "custom_cli",
+                                               "cli_command_template": "definitely-missing-ekhfini-bin"})
+                self.assertFalse(missing_cli.available)
+                self.assertIsNone(missing_cli.executable)
+                with self.assertRaises(AiError):
+                    missing_cli.check_ready()
+
 
 class PreflightTests(unittest.TestCase):
     def test_capture_probes_both_sources_and_warns_for_low_microphone_volume(self):

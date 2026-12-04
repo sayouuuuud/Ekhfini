@@ -53,10 +53,28 @@ _MAX_OUTPUT = 1024 * 1024
 
 def _resolve_binary(name):
     # Relative paths would escape the meaning of the isolated working directory.
-    if not name or ("/" in name and not Path(name).expanduser().is_absolute()):
+    if not name:
         return None
-    executable = shutil.which(str(Path(name).expanduser()))
-    return str(Path(executable).absolute()) if executable else None
+    if "/" in name or name.startswith("~"):
+        expanded = os.path.expanduser(name)
+        if not os.path.isabs(expanded):
+            return None
+        if os.path.isfile(expanded) and os.access(expanded, os.X_OK):
+            return os.path.abspath(expanded)
+        return None
+    if executable := shutil.which(name):
+        return os.path.abspath(executable)
+    for directory in (
+        Path.home() / ".local" / "bin",
+        Path.home() / ".npm-global" / "bin",
+        Path.home() / ".cargo" / "bin",
+        Path("/usr/local/bin"),
+        Path("/usr/bin"),
+    ):
+        candidate = str(directory / name)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return os.path.abspath(candidate)
+    return None
 
 
 def _expand_args(args, values):
