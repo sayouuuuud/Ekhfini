@@ -1,8 +1,12 @@
 """Private settings and credentials for the AI companion."""
+from datetime import UTC, datetime
+import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import re
+import shlex
 import stat
 import tempfile
 
@@ -12,6 +16,9 @@ from .language import tr
 
 DEFAULT_AI_SETTINGS = {
     "ai_mode": "interview",
+    "answer_backend": "api",
+    "cli_command_template": "",
+    "cli_model": "",
     "gemini_model": "gemini-2.5-flash",
     "fallback_gemini_model": "gemini-2.5-flash-lite",
     "groq_fallback_enabled": True,
@@ -35,6 +42,10 @@ MAX_CONTEXT = 24576
 MAX_CONTEXT_BYTES = 512 * 1024
 ANSWER_STYLES = ("concise", "star", "technical")
 AI_MODES = ("interview", "assessment")
+ANSWER_BACKENDS = ("api", "codex_cli", "antigravity_cli", "custom_cli")
+GROQ_RATE_HEADERS = tuple(f"x-ratelimit-{field}-{unit}"
+                         for unit in ("requests", "tokens")
+                         for field in ("remaining", "limit", "reset"))
 
 
 def valid_model(model):
@@ -89,9 +100,26 @@ def read_context_file(path, max_chars=MAX_CONTEXT) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")[:max_chars].rstrip()
 
 
+def _valid_cli_settings(settings):
+    template = settings["cli_command_template"]
+    model = settings["cli_model"]
+    if (settings["answer_backend"] not in ANSWER_BACKENDS
+            or not isinstance(template, str) or len(template) > 4096 or "\0" in template
+            or not isinstance(model, str) or len(model) > 128 or model.startswith("-")
+            or any(ord(char) < 32 for char in model)):
+        return False
+    try:
+        template.encode("utf-8")
+        model.encode("utf-8")
+        return not template or bool(shlex.split(template))
+    except (ValueError, UnicodeError):
+        return False
+
+
 def _validate_settings(settings):
     return (
-        settings["ai_mode"] in AI_MODES
+        _valid_cli_settings(settings)
+        and settings["ai_mode"] in AI_MODES
         and valid_model(settings["gemini_model"])
         and (settings["fallback_gemini_model"] == "" or valid_model(settings["fallback_gemini_model"]))
         and type(settings["groq_fallback_enabled"]) is bool
@@ -123,6 +151,7 @@ class AiStore:
         self.directory = Path(directory or Path(GLib.get_user_config_dir()) / "stealth-hud")
         self.secrets_path = self.directory / "ai_secrets.json"
         self.settings_path = self.directory / "ai_settings.json"
+        self.usage_path = self.directory / "ai_usage.json"
 
     @staticmethod
     def _load(path, defaults):
@@ -175,3 +204,40 @@ class AiStore:
             raise ValueError("Invalid AI Companion settings")
         self._write(self.settings_path, settings)
         return settings
+
+    def load_usage(self):
+        today = datetime.now(UTC).date().isoformat()
+        empty = {"date_utc": today, "groq_audio_seconds": 0.0, "groq_headers": {},
+                 "gemini_requests": 0, "retry_after": {}}
+        try:
+            data = self._load(self.usage_path, empty)
+        except (OSError, ValueError):
+            return empty
+        audio, requests = data["groq_audio_seconds"], data["gemini_requests"]
+        if (data["date_utc"] != today or type(audio) not in (float, int)
+                or not 0 <= audio <= 1e12 or not math.isfinite(audio)
+                or type(requests) is not int or requests < 0):
+            return empty
+        for name in ("groq_headers", "retry_after"):
+            if not isinstance(data[name], dict):
+                data[name] = {}
+        return data
+
+    def record_usage(self, provider, *, headers=None, audio_seconds=0, requested=False, retry_after=None):
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # Lock the directory to serialize updates even across concurrent app processes.
+        fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            usage = self.load_usage()
+            if provider == "Groq":
+                if headers:
+                    usage["groq_headers"] = headers
+                usage["groq_audio_seconds"] += audio_seconds
+            if provider == "Gemini" and requested:
+                usage["gemini_requests"] += 1
+            if retry_after is not None:
+                usage["retry_after"][provider] = retry_after
+            self._write(self.usage_path, usage)
+        finally:
+            os.close(fd)

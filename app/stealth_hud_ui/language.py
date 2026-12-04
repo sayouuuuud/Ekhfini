@@ -37,13 +37,80 @@ def tr(message):
 
 
 ARABIC = dict(line.split("|", 1) for line in """
+Highlight Key Terms & Opening|تمييز الخلاصة والمصطلحات
+Quick Refine|تحسين سريع للإجابة
+Shorter|اختصر
+Deeper|تفاصيل أكثر
+My Project|مثال من مشروعي
+Generate an answer before refining it.|أنشئ إجابة قبل تحسينها.
+Answer Backend|محرّك الإجابات
+API (Gemini / Groq)|واجهة API ‏(Gemini / Groq)
+ChatGPT (Codex CLI)|‏ChatGPT ‏(سطر أوامر Codex)
+Antigravity CLI|سطر أوامر Antigravity
+Custom CLI|أداة سطر أوامر مخصّصة
+CLI Model (Optional)|نموذج سطر الأوامر (اختياري)
+CLI Command Template (Optional Override)|قالب أمر التشغيل (تجاوز اختياري)
+Ready|جاهز
+Not found|غير موجود
+Check setup|راجع الإعدادات
+Unavailable|غير متاح
+Daily Provider Usage (UTC)|الاستخدام اليومي للمزوّدين (UTC)
+Groq remaining: {requests} requests, {tokens} tokens. Audio: {seconds:.1f} s. Gemini: {count} local requests.|المتبقي في Groq: ‏{requests} طلب، ‏{tokens} رمز. الصوت: {seconds:.1f} ثانية. طلبات Gemini المحلية: {count}.
+Save your Gemini API key before generating answers.|احفظ مفتاح Gemini قبل إنشاء الإجابات.
+Save your Groq API key before starting.|احفظ مفتاح Groq قبل بدء الاستماع.
+Enter a Groq API key to test the connection.|أدخل مفتاح Groq لاختبار الاتصال.
+The selected answer CLI was not found.|أداة سطر الأوامر المختارة غير موجودة.
+The selected answer CLI does not support screen images.|أداة سطر الأوامر المختارة لا تدعم صور الشاشة.
+Enter a valid CLI command template.|أدخل قالبًا صالحًا لأمر التشغيل.
+The Codex CLI template must use read-only exec.|يجب أن يستخدم قالب Codex الأمر exec في وضع القراءة فقط.
+The Antigravity CLI template must use sandboxed plan mode.|يجب أن يستخدم قالب Antigravity وضع التخطيط المعزول.
+Antigravity CLI requires deny rules for commands and file access.|تتطلب أداة Antigravity قواعد منع لتشغيل الأوامر والوصول إلى الملفات.
+The answer CLI reported an error. Check its sign-in and settings.|أبلغت أداة سطر الأوامر عن خطأ. راجع تسجيل الدخول والإعدادات.
+Could not read the answer CLI version.|تعذّرت قراءة إصدار أداة سطر الأوامر.
+Could not start the selected answer CLI.|تعذّر تشغيل أداة سطر الأوامر المختارة.
+Could not prepare the image for the answer CLI.|تعذّر تجهيز الصورة لأداة سطر الأوامر.
+The answer CLI returned no text.|لم تُرجع أداة سطر الأوامر أي نص.
+The answer CLI returned too much output.|تجاوزت مخرجات أداة سطر الأوامر الحد المسموح.
+The answer CLI did not respond in time.|لم تستجب أداة سطر الأوامر في الوقت المحدّد.
+Could not test the AI provider connections.|تعذّر اختبار الاتصالات بمزوّدي الذكاء الاصطناعي.
+Groq and the answer CLI checks succeeded.|نجح التحقق من Groq وأداة سطر الأوامر.
+Pre-Flight|الفحص المسبق
+Run Pre-Flight Check|شغّل الفحص المسبق
+Pre-Flight Check|الفحص المسبق
+Running checks…|جارٍ إجراء الفحوصات…
+Checks complete.|اكتملت الفحوصات.
+Pass|ناجح
+Warn|تنبيه
+Fail|فشل
+Mutter & Daemon|‏Mutter وخدمة GNOME
+Mutter patch and teleprompter viewport are active.|تعديل Mutter ومساحة عرض شريط التلقين جاهزان.
+Could not confirm the Mutter patch or teleprompter viewport.|تعذّر التحقق من تعديل Mutter أو مساحة عرض شريط التلقين.
+The GNOME Shell extension is disconnected.|إضافة GNOME Shell غير متصلة.
+PipeWire Audio|صوت PipeWire
+Playback|صوت الجهاز
+Microphone|الميكروفون
+Could not complete the PipeWire capture check.|تعذّر إكمال فحص التقاط صوت PipeWire.
+Could not find both the playback monitor and a physical microphone.|تعذّر العثور على مصدر صوت الجهاز والميكروفون الفعلي معًا.
+{source} did not deliver enough PCM data.|لم يُرسل {source} بيانات صوت PCM كافية.
+Both sources captured audio. The microphone is muted.|تم التقاط الصوت من المصدرَين. الميكروفون مكتوم.
+Both sources captured audio. Microphone volume is unavailable.|تم التقاط الصوت من المصدرَين. مستوى الميكروفون غير متاح.
+Both sources captured audio. Microphone volume is {volume}%.|تم التقاط الصوت من المصدرَين. مستوى الميكروفون {volume}٪.
+Vosk Offline Voice-Follow|متابعة الصوت محليًا عبر Vosk
+Vosk is available.|‏Vosk متاح.
+Vosk or its offline model is unavailable.|‏Vosk أو نموذجه المحلي غير متاح.
+Groq Speech Recognition|التعرّف على الكلام عبر Groq
+Active Answer Backend|محرّك الإجابات النشط
+No API key saved for this check.|لا يوجد مفتاح API محفوظ لهذا الفحص.
+The pre-flight check timed out.|انتهت مهلة الفحص المسبق.
+{provider} responded in {ms} ms.|استجاب {provider} خلال {ms} مللي ثانية.
+Could not check the selected AI provider.|تعذّر فحص مزوّد الذكاء الاصطناعي المختار.
 Windows|النوافذ
 Teleprompter|شريط التلقين
 Profiles & Rules|ملفات التعريف والقواعد
 Stealth & Capture|الإخفاء والالتقاط
 AI Companion|مساعد الذكاء الاصطناعي
 Live AI Companion|مساعد الذكاء الاصطناعي المباشر
-Audio from the selected sources goes to Groq for transcription. Transcripts and interview context go to Gemini when you generate an answer.|يُرسل الصوت من المصادر المختارة إلى Groq لتحويله إلى نص. ويُرسل النص وسياق المقابلة إلى Gemini عند إنشاء إجابة.
+Audio from the selected sources goes to Groq for transcription. Transcripts and interview context go to the selected answer backend.|يُرسل الصوت من المصادر المختارة إلى Groq لتحويله إلى نص. ويُرسل النص وسياق المقابلة إلى محرّك الإجابات المختار.
 Session|الجلسة
 Start Listening|ابدأ الاستماع
 Stop Listening|أوقف الاستماع
@@ -56,7 +123,7 @@ Assessment Mode|وضع التقييم
 Session Export & Review|تصدير ومراجعة الجلسة
 Save Transcript (.md)|حفظ نص الجلسة (.md)
 Review Performance|مراجعة الأداء
-Review sends the transcript to Gemini.|تُرسل المراجعة نص الجلسة إلى Gemini.
+Review sends the transcript to the selected answer backend.|ترسل المراجعة نص الجلسة إلى محرّك الإجابات المختار.
 Interview Review|مراجعة المقابلة
 Save Review (.md)|حفظ المراجعة (.md)
 Transcript saved.|تم حفظ نص الجلسة.

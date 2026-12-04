@@ -20,21 +20,37 @@ WARMUP_FRAMES = 5
 
 def resolve_capture_targets(include_microphone=True):
     sink = pulse("get-default-sink")
-    sources = {entry["name"] for entry in sources_info()}
+    sources = sources_info()
+    playback, microphone = select_capture_targets(sink, sources, include_microphone=include_microphone)
+    if not microphone:
+        return playback, None
+    try:
+        preferred = pulse("get-default-source")
+    except RuntimeError:
+        return playback, microphone
+    return select_capture_targets(sink, sources, preferred)
+
+
+def select_capture_targets(sink, source_entries, preferred=None, include_microphone=True):
+    sources = {entry["name"] for entry in source_entries}
     playback = f"{sink}.monitor"
     if not sink or playback not in sources or sink.startswith("stealth_hud"):
         return None, None
     if not include_microphone:
         return playback, None
-
-    try:
-        preferred = pulse("get-default-source")
-    except RuntimeError:
-        preferred = None
     physical = sorted(name for name in sources if not name.endswith(".monitor")
                       and name not in VIRTUAL_SOURCES and not name.startswith("stealth_hud"))
     microphone = preferred if preferred in physical else next(iter(physical), None)
     return playback, microphone
+
+
+def recorder_command(target):
+    properties = {"node.dont-fallback": True, "node.dont-reconnect": True}
+    if target.endswith(".monitor"):
+        # PipeWire exposes playback monitor ports on the sink node itself.
+        properties["stream.capture.sink"] = True
+    return ["pw-record", "--raw", "--target", target.removesuffix(".monitor"), "--rate", str(SAMPLE_RATE),
+            "--channels", "1", "--format", "s16", "--properties", json.dumps(properties), "-"]
 
 
 def pcm_rms(chunk):
@@ -72,17 +88,8 @@ class PipeWireVadListener:
         self._process = self._thread = None
 
     def start(self):
-        monitor = self.target.endswith(".monitor")
-        properties = {"node.dont-fallback": True, "node.dont-reconnect": True}
-        if monitor:
-            # PipeWire exposes playback monitor ports on the sink node itself.
-            properties["stream.capture.sink"] = True
-        self._process = subprocess.Popen(
-            ["pw-record", "--raw", "--target", self.target.removesuffix(".monitor"),
-             "--rate", str(SAMPLE_RATE), "--channels", "1", "--format", "s16",
-             "--properties", json.dumps(properties), "-"],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        )
+        self._process = subprocess.Popen(recorder_command(self.target),
+                                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         self._thread = Thread(target=self._read, args=(self._process.stdout,), daemon=True)
         self._thread.start()
 

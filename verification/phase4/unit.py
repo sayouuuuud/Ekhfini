@@ -111,7 +111,7 @@ class ConnectionTests(unittest.TestCase):
         with patch.dict(os.environ, {"STEALTH_HUD_SCHEMA_DIR": compiled}):
             settings = resolve_settings()
             self.assertIsNotNone(settings)
-            self.assertEqual(settings.get_strv("capture-region"), ["<Super><Shift>s"])
+            self.assertEqual(settings.get_default_value("capture-region").unpack(), ["<Super><Alt>x"])
         self.assertIsNone(resolve_settings(["/nonexistent"], None))
 
 

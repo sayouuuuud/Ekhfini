@@ -4,12 +4,15 @@ import re
 from time import monotonic
 
 MAX_TRANSCRIPT_CHARS = 2000
+REFINE_MODES = ("shorter", "deeper", "project_example")
 
 BACKCHANNEL_WORDS = frozenset({
     "ok", "okay", "yeah", "yes", "yep", "sure", "right", "alright", "uh", "huh", "uhhuh",
     "um", "hmm", "mhm", "mm", "got", "it", "i", "see", "makes", "sense", "good", "great",
     "nice", "cool", "interesting", "fair", "enough", "go", "ahead", "continue", "thanks",
     "thank", "you", "no", "problem", "welcome", "exact", "exactly", "true", "definitely",
+    "تمام", "ايوه", "اه", "ماشي", "اوكي", "اوك", "حلو", "ممتاز", "بالظبط", "فاهم",
+    "كمل", "اتفضل", "صح", "يعني", "امم", "شكرا", "طيب", "حاضر", "فعلا",
 })
 
 REVIEW_SYSTEM_PROMPT = (
@@ -96,6 +99,19 @@ def build_system_prompt(budget, interview_context, style="concise", mode="interv
     return prompt
 
 
+def build_refine_prompt(mode, last_answer, budget, interview_context, ai_mode):
+    directives = {
+        "shorter": "Keep the core takeaway and condense it into one or two punchy spoken sentences.",
+        "deeper": ("Add concrete technical depth on the relevant architecture, trade-offs, complexity, "
+                   "or edge cases. Keep the spoken sentences concise."),
+        "project_example": ("Ground the answer in a real project strictly from the candidate's context notes. "
+                            "If the notes do not support a relevant example, say so briefly."),
+    }
+    prompt = build_system_prompt(budget, interview_context, mode=ai_mode)
+    prompt += f"\n\nFor this revision, prioritize this instruction over the earlier length guidance: {directives[mode]}"
+    return prompt, [{"speaker": "Interviewer", "text": f"Revise this previous answer:\n{last_answer}"}]
+
+
 def build_screen_prompt(budget, context, style, mode):
     if mode == "interview":
         prompt = (
@@ -169,11 +185,13 @@ def silence_hallucination(text, wav, threshold):
 
 
 def normalize_words(text: str) -> list[str]:
-    return [w.strip("'") for w in re.findall(r"[a-z0-9']+", (text or "").lower()) if w.strip("'")]
+    text = re.sub(r"[\u0640\u064b-\u065f\u0670]", "", (text or "").lower())
+    text = text.translate(str.maketrans("أإآىة", "ااايه"))
+    return re.findall(r"[^\W_]+(?:'[^\W_]+)*", text, re.UNICODE)
 
 
 def is_backchannel(text: str) -> bool:
-    if "?" in (text or ""):
+    if any(mark in (text or "") for mark in ("?", "؟")):
         return False
     words = normalize_words(text)
     if not words:
@@ -195,8 +213,11 @@ def is_candidate_echo(text: str, recent_candidate_turns: deque, now: float | Non
         if now_ts - ts > window_s:
             continue
         union_words.update(cand_words)
-        if cand_text and (probe_text in cand_text or (len(cand_words) >= 3 and cand_text in probe_text)):
-            return True
+        if cand_text:
+            candidate = f" {cand_text} "
+            probe_phrase = f" {probe_text} "
+            if probe_phrase in candidate or (len(cand_words) >= 3 and candidate in probe_phrase):
+                return True
     if not union_words:
         return False
     overlap = sum(1 for w in probe if w in union_words) / len(probe)

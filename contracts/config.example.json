@@ -44,6 +44,7 @@
     "width_percent": null,
     "height_px": 120,
     "alignment": "center",
+    "highlight_keywords": true,
     "position_mode": "top",
     "x_px": null,
     "y_px": null,

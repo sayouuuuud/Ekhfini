@@ -160,6 +160,13 @@ export class FloatingControls {
             this._action(this._menu, 'stealth-hud-quick-ai-solve',
                 this._text('AI: Solve Screen', 'الذكاء الاصطناعي: حل الشاشة'),
                 () => this._controller.requestAiAction('solve_screen'));
+            for (const [mode, english, arabic] of [
+                ['shorter', 'Shorter', 'اختصر'],
+                ['deeper', 'Deeper', 'تفاصيل أكثر'],
+                ['project_example', 'My Project', 'مثال من مشروعي'],
+            ])
+                this._action(this._menu, `stealth-hud-quick-refine-${mode}`, this._text(english, arabic),
+                    () => this._controller.requestAiAction(`refine_${mode}`));
         }
         this._action(this._menu, 'stealth-hud-quick-quit',
             this._text('Quit Ekhfini', 'إغلاق Ekhfini'),

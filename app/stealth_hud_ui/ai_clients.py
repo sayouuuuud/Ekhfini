@@ -1,9 +1,12 @@
 """Groq transcription and the Gemini streaming REST API."""
-import json
 import base64
+from io import BytesIO
+import json
+import re
+import wave
 from copy import deepcopy
 
-from .ai_secrets import valid_groq_chat_model, valid_model
+from .ai_secrets import GROQ_RATE_HEADERS, valid_groq_chat_model, valid_model
 from .language import tr
 
 GROQ_API = "https://api.groq.com/openai/v1"
@@ -43,11 +46,12 @@ def _sse_data(lines, cancel_event):
 
 
 class _Provider:
-    def __init__(self, key):
+    def __init__(self, key, *, on_usage=None, timeout=None):
+        self._on_usage = on_usage
         self._httpx = _httpx()
         self._client = self._httpx.Client(
             headers=self._headers(key),
-            timeout=self._httpx.Timeout(connect=5, read=30, write=10, pool=5),
+            timeout=timeout if timeout is not None else self._httpx.Timeout(connect=5, read=30, write=10, pool=5),
         )
 
     def __enter__(self):
@@ -56,8 +60,25 @@ class _Provider:
     def __exit__(self, *_):
         self._client.close()
 
+    def _usage(self, **fields):
+        if self._on_usage is not None:
+            self._on_usage(self.name, **fields)
+
     def _check(self, response):
         status = response.status_code
+        fields = {}
+        if self.name == "Groq":
+            fields["headers"] = {}
+            for name in GROQ_RATE_HEADERS:
+                value = response.headers.get(name, "")
+                pattern = r"[0-9]{1,16}" if "-reset-" not in name else r"[0-9a-zA-Z .:+,-]{1,64}"
+                if re.fullmatch(pattern, value):
+                    fields["headers"][name] = value
+        if status == 429:
+            value = response.headers.get("retry-after", "")
+            fields["retry_after"] = value if re.fullmatch(r"[0-9a-zA-Z :,+-]{1,64}", value) else ""
+        if fields.get("headers") or "retry_after" in fields:
+            self._usage(**fields)
         if 200 <= status < 300:
             return
         if status in (401, 403):
@@ -80,6 +101,8 @@ class _Provider:
 
     def _request(self, method, url, **kwargs):
         try:
+            if self.name == "Gemini":
+                self._usage(requested=True)
             response = self._client.request(method, url, **kwargs)
             self._check(response)
             return response
@@ -100,6 +123,11 @@ class GroqSttClient(_Provider):
         try:
             text = response.json()["text"]
             if isinstance(text, str):
+                try:
+                    with wave.open(BytesIO(wav_bytes)) as wav:
+                        self._usage(audio_seconds=wav.getnframes() / wav.getframerate())
+                except (EOFError, wave.Error):
+                    pass
                 return text.strip()
         except (ValueError, KeyError, TypeError):
             pass
@@ -150,6 +178,7 @@ class GeminiStreamClient(_Provider):
             "generationConfig": generation_config,
         }
         try:
+            self._usage(requested=True)
             with self._client.stream("POST", url, params={"alt": "sse"}, json=payload) as response:
                 self._check(response)
                 for data in _sse_data(response.iter_lines(), cancel_event):

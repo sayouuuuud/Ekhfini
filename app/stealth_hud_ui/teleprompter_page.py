@@ -70,6 +70,8 @@ class TeleprompterPage(Adw.PreferencesPage):
         appearance.add(padding)
         self.padding = {key: spin(padding, tr(key.title()), 0, 128, 1,
                                   lambda v, k=key: self._set_padding(k, int(v))) for key in PADDING}
+        self.highlight = toggle(appearance, tr("Highlight Key Terms & Opening"),
+                                lambda value: self._edit("highlight_keywords", value))
         self.click = toggle(appearance, tr("Click-Through Mode"), lambda val: self._edit("click_through", val))
         button_row(appearance, tr("Save Pending Layout Changes"), tr("Save Layout"), self.flush)
 
@@ -114,6 +116,7 @@ class TeleprompterPage(Adw.PreferencesPage):
         for key, row in self.padding.items():
             row.set_value(settings["padding_px"][key])
         self.click.set_active(settings["click_through"])
+        self.highlight.set_active(settings.get("highlight_keywords", True))
         self.directory.set_subtitle(settings["notes_dir"] or str(self.host.store.directory / "notes"))
         if not self.card_dirty:
             self.restored_notes = deepcopy(config["notes"])

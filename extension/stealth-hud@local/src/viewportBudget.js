@@ -28,14 +28,17 @@ export function textDimensions(settings, monitor, context) {
 }
 
 // Pango line offsets are UTF-8 bytes. Using JS string offsets here would split Arabic and emoji.
-export function wrapText(context, font, width, text) {
+export function wrapText(context, font, width, text, markup = null) {
     if (!text || width <= 0)
         return [];
     const layout = Pango.Layout.new(context);
     layout.set_font_description(font);
     layout.set_width(width * Pango.SCALE);
     layout.set_wrap(Pango.WrapMode.WORD_CHAR);
-    layout.set_text(text, -1);
+    if (markup === null)
+        layout.set_text(text, -1);
+    else
+        layout.set_markup(markup, -1);
     const bytes = new TextEncoder().encode(text);
     const decoder = new TextDecoder();
     return layout.get_lines_readonly().map(line =>

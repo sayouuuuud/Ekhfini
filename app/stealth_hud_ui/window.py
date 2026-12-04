@@ -7,6 +7,7 @@ from .language import tr
 from gi.repository import Adw, Gio, GLib, Gtk
 
 from .ai_page import AiPage
+from .ai_prompts import REFINE_MODES
 from .config_store import ConfigStore, DEFAULTS, ConfigError
 from .dbus_client import DaemonClient
 from .preview import SharePreview
@@ -247,7 +248,11 @@ class MainWindow(Adw.ApplicationWindow):
 
     def on_signal(self, signal, args):
         if signal == "AiActionRequested":
-            self.ai.handle_action(args[0])
+            action = args[0]
+            if action.startswith("refine_") and (mode := action.removeprefix("refine_")) in REFINE_MODES:
+                self.ai.service.refine_last_answer(mode)
+            else:
+                self.ai.handle_action(action)
         elif signal == "WindowsChanged":
             self.refresh_windows()
             self.refresh_status()

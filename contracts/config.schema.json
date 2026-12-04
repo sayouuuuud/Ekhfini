@@ -133,6 +133,10 @@
           "minimum": 1,
           "maximum": 8192
         },
+        "highlight_keywords": {
+          "type": "boolean",
+          "default": true
+        },
         "alignment": {
           "enum": [
             "center",

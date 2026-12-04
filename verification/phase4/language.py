@@ -24,6 +24,15 @@ class Check(Application):
             assert window.stealth.language.get_title() == ('لغة التطبيق' if arabic else 'App Language')
             assert window.content_page.get_title() == ('النوافذ' if arabic else 'Windows')
             assert window.get_direction() == (Gtk.TextDirection.RTL if arabic else Gtk.TextDirection.LTR)
+            assert window.ai.backend.get_title() == ('محرّك الإجابات' if arabic else 'Answer Backend')
+            assert window.teleprompter.highlight.get_title() == (
+                'تمييز الخلاصة والمصطلحات' if arabic else 'Highlight Key Terms & Opening')
+            assert window.teleprompter.highlight.get_active()
+            assert not any(button.get_sensitive() for button in window.ai.refine_buttons)
+            window.ai.backend.set_selected(3)
+            assert window.ai.cli_template.get_visible()
+            window.ai.backend.set_selected(0)
+            assert not window.ai.cli_template.get_visible()
             window.stealth.language.set_selected(0 if arabic else 1)
             assert read_language() == ('en' if arabic else 'ar')
             self.tested = True

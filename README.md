@@ -119,13 +119,26 @@ rm -rf "$TMP_DIR"
 1. **Hide windows** — Open **Windows** and mark windows as excluded, or configure automatic rules under **Profiles & Rules**.
 2. **Verify your share** — Start sharing the **entire monitor** through the GNOME portal and confirm with **Live Share Preview** or your meeting app's preview.
 3. **Floating control & teleprompter** — Drag the floating ball or teleprompter top bar anywhere on screen, and edit notes or layout on the **Teleprompter** page.
-4. **AI Companion** — Open **AI Companion**, save your Groq and Gemini API keys locally, attach your `.md` resume/project context file, and select your **AI Mode**:
+4. **AI Companion** — Open **AI Companion**, save your Groq API key for live listening, pick an **Answer Backend**, attach your `.md` resume/project context file, and select your **AI Mode**:
    - **Interview Mode** for live interviews (first-person humanized answers, `.md` context active for both speech and `Solve Screen`, echo/backchannel protection).
    - **Assessment Mode** for exams and video assessments (direct concise answers, teleprompter locked against background/improvised speech, local Vosk tracking active).
 5. **Recording audio** — Under **Stealth & Capture → Recording Audio**, enable **System Audio** or **System Audio + Microphone** as needed.
 6. **Language** — Choose **English** or **العربية** under **Stealth & Capture → Appearance & Language**, then close and reopen the app.
 
 During a share, Dash to Dock integration hides an application icon when all its taskbar windows are excluded. If the app has both public and excluded windows, its dock entry retains the public ones (tested with Dash to Dock 110).
+
+### AI answer backends
+
+In **AI Companion → Answer Backend**, choose **API (Gemini / Groq)** or an installed CLI. Groq still transcribes live audio. The selected answer backend receives the transcript or question and any context you supply. **Solve Screen** requires an answer backend that accepts images.
+
+| Backend | Setup |
+| --- | --- |
+| API (Gemini / Groq) | Save both API keys for live listening. Gemini handles answers and screen images. |
+| ChatGPT (Codex CLI) | Install and sign in to the official `codex` CLI. Ekhfini runs read-only `codex exec` with shell tools disabled, and can pass a screen image. |
+| Antigravity CLI | Install and sign in to the official `agy` CLI. In its permission settings, deny `command(*)`, `read_file(*)`, and `write_file(*)`. Ekhfini launches it in sandboxed plan mode. The default preset accepts text. |
+| Custom CLI | Enter the executable and arguments in **CLI Command Template**. Configure an executable you trust. Ekhfini parses arguments directly and supplies the prompt over stdin unless the command uses `{prompt}`. Available placeholders include `{system_prompt}`, `{model}`, and `{image_path}`. |
+
+Use **Run Pre-Flight Check** to check the GNOME daemon, briefly sample both audio sources without saving or uploading the samples, detect Vosk, and verify the provider connections. **Daily Provider Usage (UTC)** shows Groq's latest available quota headers and measured transcription time, plus Gemini requests counted by Ekhfini. **Shorter**, **Deeper**, and **My Project** revise the latest answer from the app or floating controls. **Teleprompter → Highlight Key Terms & Opening** enables color cues for unread text.
 
 ### Default shortcuts
 
@@ -150,6 +163,7 @@ Change shortcuts in **Stealth & Capture**. Pointer freeze preserves the exported
 - Main settings: `~/.config/stealth-hud/config.json`
 - UI language preference: `~/.config/stealth-hud/ui-language`
 - AI Companion settings & keys: `~/.config/stealth-hud/ai_settings.json` and `~/.config/stealth-hud/ai_secrets.json` (mode `0600`)
+- Daily AI provider usage: `~/.config/stealth-hud/ai_usage.json` (mode `0600`)
 - Optional local Vosk runtime & model: `~/.local/share/stealth-hud/vosk/`
 - Default silent screenshots: `~/Pictures/StealthCaptures`
 - Saved AI transcripts & reviews: `~/Documents/Ekhfini-Transcripts`

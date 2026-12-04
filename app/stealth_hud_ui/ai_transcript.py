@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import tempfile
 
+from .ai_backends import CliStreamClient
 from .ai_clients import AiError, GeminiStreamClient
 from .ai_prompts import REVIEW_SYSTEM_PROMPT
 from .language import tr
@@ -69,18 +70,23 @@ def save_markdown(text, prefix, directory=None):
         Path(temporary).unlink(missing_ok=True)
 
 
-def generate_review_text(entries, settings, keys):
-    key = keys["gemini_api_key"]
-    if not key:
-        raise AiError(tr("Save your Gemini API key before requesting a review."))
+def generate_review_text(entries, settings, keys, on_usage=None, cancel_event=None):
     secret_values = keys.values()
     sanitized = [{**entry, "text": redact_secrets(entry["text"], secret_values)} for entry in entries]
     text = review_transcript(sanitized)
-    with GeminiStreamClient(key) as client:
+    if settings.get("answer_backend", "api") != "api":
+        return CliStreamClient(settings).generate_text(REVIEW_SYSTEM_PROMPT, text, cancel_event=cancel_event)
+    key = keys["gemini_api_key"]
+    if not key:
+        raise AiError(tr("Save your Gemini API key before requesting a review."))
+    if cancel_event is not None and cancel_event.is_set():
+        return ""
+    with GeminiStreamClient(key, on_usage=on_usage) as client:
         try:
             return client.generate_text(REVIEW_SYSTEM_PROMPT, text, settings["gemini_model"])
         except AiError as error:
             fallback = settings["fallback_gemini_model"]
-            if not error.retryable or not fallback or fallback == settings["gemini_model"]:
+            if (not error.retryable or not fallback or fallback == settings["gemini_model"]
+                    or (cancel_event is not None and cancel_event.is_set())):
                 raise
             return client.generate_text(REVIEW_SYSTEM_PROMPT, text, fallback)

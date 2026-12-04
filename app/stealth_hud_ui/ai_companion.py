@@ -1,5 +1,6 @@
-"""Coordinate audio transcription, Gemini answers, and the Shell teleprompter."""
+"""Coordinate audio transcription, answer providers, and the Shell teleprompter."""
 from collections import deque
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import datetime
 from queue import Empty, Full, Queue
@@ -10,10 +11,13 @@ import uuid
 from gi.repository import GLib
 
 from .ai_audio import FRAME_MS, PipeWireDeviceWatcher, PipeWireVadListener, resolve_capture_targets
+from .ai_backends import CliStreamClient
 from .ai_clients import AiError, GeminiStreamClient, GroqChatClient, GroqSttClient
 from .ai_prompts import (
     MAX_TRANSCRIPT_CHARS,
+    REFINE_MODES,
     answer_max_tokens,
+    build_refine_prompt,
     build_screen_prompt,
     build_system_prompt,
     gemini_contents,
@@ -67,6 +71,8 @@ class _Answer:
     mode: str = "interview"
     image_png: bytes | None = None
     image_mime_type: str = "image/png"
+    cli: CliStreamClient | None = None
+    keys: dict = field(default_factory=dict)
     cancelled: Event = field(default_factory=Event)
 
 
@@ -110,23 +116,27 @@ class AiCompanionService:
 
     _read_ai_capture = staticmethod(read_ai_capture)
 
-    def __init__(self, dbus_client, store, on_status_change, on_transcript_update):
+    def __init__(self, dbus_client, store, on_status_change, on_transcript_update, on_quota_update=None):
         self.bus = dbus_client
         self.store = store
         self.on_status_change = on_status_change
         self.on_transcript_update = on_transcript_update
+        self.on_quota_update = on_quota_update
+        self._quota_idle_pending = False
+        self._quota_lock = Lock()
         self.budget = {}
         self.current_stream_id = None
         self.current_stream_text = ""
         self._history = deque()
         self._session_log = deque(maxlen=MAX_SESSION_LOG)
         self._review_generation = 0
+        self._review_cancel = Event()
         self._session = self._answer = None
         self._vision_session = None
         self._capture_pending = False
         self._transcription_sessions = Queue(maxsize=1)
         self._answer_sessions = Queue(maxsize=1)
-        self._workers = []
+        self._transcription_worker = self._answer_worker = None
         self._closed = False
 
     @property
@@ -140,6 +150,35 @@ class AiCompanionService:
     @property
     def has_session_log(self):
         return bool(self._session_log)
+
+    @property
+    def latest_answer(self):
+        return self.current_stream_text.strip() or next(
+            (entry["text"] for entry in reversed(self._session_log) if entry["speaker"] == "AI Answer"), "")
+
+    def get_quota_summary(self):
+        return self.store.load_usage()
+
+    def record_usage(self, provider, **fields):
+        try:
+            self.store.record_usage(provider, **fields)
+        except (OSError, ValueError):
+            return
+        if self.on_quota_update is None:
+            return
+
+        def deliver():
+            with self._quota_lock:
+                self._quota_idle_pending = False
+            if not self._closed:
+                self.on_quota_update(self.get_quota_summary())
+            return GLib.SOURCE_REMOVE
+
+        with self._quota_lock:
+            if self._quota_idle_pending:
+                return
+            self._quota_idle_pending = True
+        GLib.idle_add(deliver)
 
     def _log_turn(self, speaker, text):
         self._session_log.append({"time": datetime.now().strftime("%H:%M:%S"),
@@ -167,12 +206,14 @@ class AiCompanionService:
             return
         self._review_generation += 1
         generation = self._review_generation
+        self._review_cancel.set()
+        self._review_cancel = cancel = Event()
 
         def run():
             try:
                 settings = self.store.load_settings()
                 keys = self.store.load_secrets()
-                result, error = generate_review_text(entries, settings, keys), None
+                result, error = generate_review_text(entries, settings, keys, self.record_usage, cancel), None
             except AiError as exc:
                 result, error = None, str(exc)
             except (OSError, ValueError):
@@ -230,8 +271,13 @@ class AiCompanionService:
         except (OSError, ValueError):
             self.on_status_change(tr("Could not load AI Companion settings or keys."))
             return
-        if not all(keys.values()):
-            self.on_status_change(tr("Save both API keys before starting."))
+        if not keys["groq_api_key"]:
+            self.on_status_change(tr("Save your Groq API key before starting."))
+            return
+        try:
+            self._answer_backend(settings, keys)
+        except AiError as error:
+            self.on_status_change(str(error))
             return
         if path := settings.get("context_file"):
             try:
@@ -239,8 +285,13 @@ class AiCompanionService:
             except ValueError as error:
                 self.on_status_change(str(error))
                 return
+        if self._vision_session is not None:
+            self._vision_session.stopped.set()
+            self._vision_session = None
+            self._cancel_answer()
         self._history = deque(maxlen=settings["max_history_turns"])
         self._session_log.clear()
+        self._review_cancel.set()
         self._review_generation += 1
         self.on_transcript_update([])
         self._session = session = _Session(settings, keys)
@@ -250,13 +301,18 @@ class AiCompanionService:
             session.vosk_worker = Thread(target=self._vosk_loop, args=(session,), daemon=True)
             session.vosk_worker.start()
         self.on_status_change(tr("Connecting to audio…"))
-        if not self._workers:
-            for inbox, worker in ((self._transcription_sessions, self._transcribe),
-                                  (self._answer_sessions, self._stream_answers)):
-                thread = Thread(target=self._work, args=(inbox, worker), daemon=True)
-                self._workers.append(thread)
-                thread.start()
+        if self._transcription_worker is None:
+            self._transcription_worker = Thread(target=self._work,
+                                               args=(self._transcription_sessions, self._transcribe), daemon=True)
+            self._transcription_worker.start()
+        self._watch_answers(session)
         _keep_latest(self._transcription_sessions, session)
+
+    def _watch_answers(self, session):
+        if self._answer_worker is None:
+            self._answer_worker = Thread(target=self._work,
+                                         args=(self._answer_sessions, self._stream_answers), daemon=True)
+            self._answer_worker.start()
         _keep_latest(self._answer_sessions, session)
 
     def stop(self):
@@ -280,6 +336,7 @@ class AiCompanionService:
 
     def shutdown(self):
         self._closed = True
+        self._review_cancel.set()
         self.stop()
         if self._vision_session:
             self._vision_session.stopped.set()
@@ -323,7 +380,7 @@ class AiCompanionService:
             raise AiError(tr("Select a playback device in Sound Settings before starting."))
         if settings["listen_user_mic"] and not microphone:
             raise AiError(tr("Select a microphone in Sound Settings or turn off microphone context."))
-        with GroqSttClient(session.keys["groq_api_key"]) as groq:
+        with GroqSttClient(session.keys["groq_api_key"], on_usage=self.record_usage) as groq:
             self._post(session, self._open_capture, playback, microphone)
             for generation, speaker, payload in _jobs(session.audio, session.stopped):
                 if generation != session.history_generation:
@@ -599,6 +656,8 @@ class AiCompanionService:
         self._cancel_answer()
         self._history.clear()
         self._session_log.clear()
+        self.current_stream_id, self.current_stream_text = None, ""
+        self._review_cancel.set()
         self._review_generation += 1
         self.on_transcript_update([])
         if self.running:
@@ -610,28 +669,69 @@ class AiCompanionService:
             if self.ready:
                 self.on_status_change(tr("Listening…"))
 
+    @staticmethod
+    def _answer_backend(settings, keys, *, vision=False):
+        if settings.get("answer_backend", "api") == "api":
+            if not keys["gemini_api_key"]:
+                raise AiError(tr("Save your Gemini API key before generating answers."))
+            return None
+        cli = CliStreamClient(settings)
+        cli.check_ready()
+        if vision and not cli.supports_vision:
+            raise AiError(tr("The selected answer CLI does not support screen images."))
+        return cli
+
     def _request_answer(self, session):
-        self._cancel_answer()
         try:
             settings = self.store.load_settings()
         except (OSError, ValueError):
             self.on_status_change(tr("Could not load AI Companion settings."))
             return
-        mode = settings.get("ai_mode", "interview")
-        session.settings["ai_mode"] = mode
+        mode = settings["ai_mode"]
         try:
             context = interview_context(settings) if mode == "interview" else ""
-        except ValueError as error:
+            cli = self._answer_backend(settings, session.keys)
+        except (ValueError, AiError) as error:
             self.on_status_change(str(error))
             return
-        # This stream ID keeps Shell on the spoken line as new chunks arrive.
+        session.settings["ai_mode"] = mode
+        prompt = build_system_prompt(self.budget, context, settings["answer_style"], mode=mode)
+        self._queue_answer(settings, session.keys, cli, prompt, list(self._history))
+
+    def refine_last_answer(self, mode):
+        if mode not in REFINE_MODES or self._closed or not self.bus.connected:
+            return
+        previous = self.latest_answer
+        if not previous:
+            self.on_status_change(tr("Generate an answer before refining it."))
+            return
+        try:
+            settings, keys = self.store.load_settings(), self.store.load_secrets()
+            cli = self._answer_backend(settings, keys)
+            context = interview_context(settings)
+        except (ValueError, AiError) as error:
+            self.on_status_change(str(error))
+            return
+        except OSError:
+            self.on_status_change(tr("Could not load AI Companion settings or keys."))
+            return
+        prompt, history = build_refine_prompt(mode, previous, self.budget, context, settings["ai_mode"])
+        self._queue_answer(settings, keys, cli, prompt, history,
+                           style="technical" if mode == "deeper" else "concise")
+
+    def _queue_answer(self, settings, keys, cli, prompt, history, *, style=None, image=None):
+        self._cancel_answer()
+        session = self._session or self._vision_session
+        if session is None:
+            self._vision_session = session = _Session(settings, keys)
+            self._watch_answers(session)
         prefix = "ai-follow" if session.voice_follow else "ai"
-        history = list(self._history)
-        answer = _Answer(build_system_prompt(self.budget, context, settings["answer_style"], mode=mode),
-                         gemini_contents(history), f"{prefix}-{uuid.uuid4().hex[:10]}",
-                         settings["answer_style"], history, settings["gemini_model"],
+        image_bytes, image_mime = image or (None, "image/png")
+        answer = _Answer(prompt, gemini_contents(history), f"{prefix}-{uuid.uuid4().hex[:10]}",
+                         style or settings["answer_style"], history, settings["gemini_model"],
                          settings["fallback_gemini_model"], settings["groq_fallback_enabled"],
-                         settings["groq_chat_model"], mode=mode)
+                         settings["groq_chat_model"], mode=settings["ai_mode"], image_png=image_bytes,
+                         image_mime_type=image_mime, cli=cli, keys=keys)
         self._answer = answer
         self.on_status_change(tr("Streaming Answer…"))
         _keep_latest(session.answers, answer)
@@ -651,9 +751,10 @@ class AiCompanionService:
         try:
             settings = self.store.load_settings()
             keys = self.store.load_secrets()
-            if not keys["gemini_api_key"]:
-                self.on_status_change(tr("Save your Gemini API key before solving the screen."))
-                return
+            cli = self._answer_backend(settings, keys, vision=True)
+        except AiError as error:
+            self.on_status_change(str(error))
+            return
         except (OSError, ValueError):
             self.on_status_change(tr("Could not load AI Companion settings or keys."))
             return
@@ -680,30 +781,9 @@ class AiCompanionService:
                 return
             if self._closed or not self.bus.connected:
                 return
-            image_bytes, image_mime = compress_screen_image(png)
-            self._cancel_answer()
-            if self._vision_session:
-                self._vision_session.stopped.set()
-            session = self._session or _Session(settings, keys)
-            if not self._session:
-                self._vision_session = session
+            image = compress_screen_image(png) if cli is None else (png, "image/png")
             prompt, history = build_screen_prompt(self.budget, context, settings["answer_style"], mode)
-            prefix = "ai-follow" if session.voice_follow else "ai"
-            answer = _Answer(prompt, gemini_contents(history), f"{prefix}-{uuid.uuid4().hex[:10]}",
-                             settings["answer_style"], history, settings["gemini_model"],
-                             settings["fallback_gemini_model"], False, settings["groq_chat_model"],
-                             mode=mode, image_png=image_bytes, image_mime_type=image_mime)
-            self._answer = answer
-            self.on_status_change(tr("Streaming Answer…"))
-
-            def stream():
-                try:
-                    with GeminiStreamClient(keys["gemini_api_key"]) as gemini:
-                        self._stream_answer(session, gemini, answer)
-                except AiError as exc:
-                    self._post(session, self._finish_answer, answer, str(exc))
-
-            Thread(target=stream, daemon=True).start()
+            self._queue_answer(settings, keys, cli, prompt, history, image=image)
 
         self.bus.call("CaptureForAi", callback=captured, timeout=10000)
 
@@ -715,12 +795,27 @@ class AiCompanionService:
                 self.bus.call("AppendStreamChunk", "(ssb)", (answer.stream_id, "", True))
 
     def _stream_answers(self, session):
-        with GeminiStreamClient(session.keys["gemini_api_key"]) as gemini:
+        gemini = gemini_key = None
+        with ExitStack() as providers:
             for answer in _jobs(session.answers, session.stopped):
                 if answer.cancelled.is_set():
                     continue
                 try:
-                    self._stream_answer(session, gemini, answer)
+                    if answer.cli is not None:
+                        stream = answer.cli.stream_answer(
+                            answer.prompt, answer.contents, cancel_event=answer.cancelled,
+                            image_png_bytes=answer.image_png, image_mime_type=answer.image_mime_type,
+                            max_tokens=answer_max_tokens(answer.mode, answer.style, answer.image_png is not None),
+                        )
+                        self._consume_answer(session, answer, stream, False, "", MAX_HUD_CHARS, monotonic())
+                    else:
+                        key = answer.keys["gemini_api_key"]
+                        if key != gemini_key:
+                            providers.close()
+                            gemini_key = None
+                            gemini = providers.enter_context(GeminiStreamClient(key, on_usage=self.record_usage))
+                            gemini_key = key
+                        self._stream_answer(session, gemini, answer)
                 except AiError as error:
                     self._post(session, self._finish_answer, answer, str(error))
 
@@ -741,7 +836,7 @@ class AiCompanionService:
                 self._post(session, self._fallback_status, answer, message)
             try:
                 if provider == "groq":
-                    with GroqChatClient(session.keys["groq_api_key"]) as groq:
+                    with GroqChatClient(answer.keys["groq_api_key"], on_usage=self.record_usage) as groq:
                         stream = groq.stream_answer(groq_messages(answer.prompt, answer.history_snapshot), model,
                                                     answer.cancelled, max_tokens=max_tokens)
                         published_any = self._consume_answer(session, answer, stream, published_any, pending, remaining, last_sent)
@@ -798,7 +893,8 @@ class AiCompanionService:
         if is_new_stream:
             if not chunk:
                 if final:
-                    self._finish_answer(session, answer, tr("Gemini returned no answer."))
+                    message = "The answer CLI returned no text." if answer.cli else "Gemini returned no answer."
+                    self._finish_answer(session, answer, tr(message))
                 return
             self.current_stream_id, self.current_stream_text = answer.stream_id, ""
             if session.settings["auto_show_hud"] and not self.budget.get("visible"):
@@ -806,6 +902,8 @@ class AiCompanionService:
             title = "" if session.voice_follow else tr("AI Answer")
             self._send(session, answer, "SetTeleprompterContent", "(sss)", (title, "", "stream"))
         self.current_stream_text += chunk
+        if is_new_stream:
+            self.on_transcript_update(list(self._history))
         self._send(session, answer, "AppendStreamChunk", "(ssb)", (answer.stream_id, chunk, final))
         if session.voice_follow and self.current_stream_id:
             if is_new_stream:

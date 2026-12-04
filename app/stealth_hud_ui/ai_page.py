@@ -3,9 +3,15 @@ from threading import Thread
 
 from gi.repository import Adw, GLib, Gtk
 
-from .ai_clients import AiError, test_gemini, test_groq
+from .ai_backends import CliStreamClient, DEFAULT_CLI_PRESETS
+from .ai_clients import AiError, GeminiStreamClient, GroqSttClient
 from .ai_companion import AiCompanionService
-from .ai_secrets import AI_MODES, ANSWER_STYLES, AiStore, DEFAULT_AI_SETTINGS, DEFAULT_KEYS, MAX_CONTEXT, read_context_file, valid_key, valid_model
+from .ai_preflight import run_preflight
+from .ai_prompts import REFINE_MODES
+from .ai_secrets import (
+    AI_MODES, ANSWER_BACKENDS, ANSWER_STYLES, AiStore, DEFAULT_AI_SETTINGS, DEFAULT_KEYS,
+    MAX_CONTEXT, read_context_file, valid_key, valid_model,
+)
 from .language import tr
 from .widgets import button, button_row, choices, choose_file, group, spin, toggle
 
@@ -19,12 +25,13 @@ class AiPage(Adw.PreferencesPage):
         self.host = host
         self.store = AiStore(host.store.directory)
         self.service = None
-        self._closed = self._testing = False
+        self._closed = self._testing = self._preflight_running = False
+        self._quota_timer = 0
         self._loading = True
 
         live = group(self, tr("Live AI Companion"),
                      tr("Audio from the selected sources goes to Groq for transcription. "
-                        "Transcripts and interview context go to Gemini when you generate an answer."))
+                        "Transcripts and interview context go to the selected answer backend."))
         self.status, self.listen = button_row(live, tr("Session"), tr("Start Listening"),
                                               self._toggle_listening, tr("Idle"))
         self.listen.add_css_class("suggested-action")
@@ -45,8 +52,16 @@ class AiPage(Adw.PreferencesPage):
         actions.add_suffix(self.solve)
         actions.add_suffix(self.clear)
         live.add(actions)
+        refine = Adw.ActionRow(title=tr("Quick Refine"))
+        self.refine_buttons = []
+        for label, mode in zip((tr("Shorter"), tr("Deeper"), tr("My Project")), REFINE_MODES, strict=True):
+            control = button(label, lambda mode=mode: self.service.refine_last_answer(mode))
+            control.set_sensitive(False)
+            refine.add_suffix(control)
+            self.refine_buttons.append(control)
+        live.add(refine)
         export = Adw.ActionRow(title=tr("Session Export & Review"),
-                               subtitle=tr("Review sends the transcript to Gemini."), use_markup=False)
+                               subtitle=tr("Review sends the transcript to the selected answer backend."), use_markup=False)
         self.save_transcript_btn = button(tr("Save Transcript (.md)"), self._save_transcript)
         self.review_btn = button(tr("Review Performance"), self._review_performance)
         self.save_transcript_btn.set_sensitive(False)
@@ -67,9 +82,26 @@ class AiPage(Adw.PreferencesPage):
         self.test_connection = button(tr("Test Connection"), self._test_connection)
         keys.add_suffix(self.test_connection)
         credentials.add(keys)
+        self.quota_row = Adw.ActionRow(title=tr("Daily Provider Usage (UTC)"), use_markup=False)
+        credentials.add(self.quota_row)
+        _, self.preflight_button = button_row(credentials, tr("Pre-Flight"), tr("Run Pre-Flight Check"),
+                                              self._run_preflight)
+        self.preflight_button.set_sensitive(False)
 
         models = group(self, tr("Model & Trigger Settings"),
                        tr("Settings changes apply the next time you start listening."))
+        backend_labels = (tr("API (Gemini / Groq)"),) + tuple(
+            tr(preset["label"]) for preset in DEFAULT_CLI_PRESETS.values())
+        self.backend = choices(models, tr("Answer Backend"), backend_labels, self._backend_changed)
+        self.backend_status = Gtk.Label(valign=Gtk.Align.CENTER)
+        self.backend_status.add_css_class("dim-label")
+        self.backend.add_suffix(self.backend_status)
+        self.cli_model = Adw.EntryRow(title=tr("CLI Model (Optional)"), show_apply_button=True)
+        self.cli_model.connect("apply", lambda *_: self._save_cli_field("cli_model", self.cli_model))
+        models.add(self.cli_model)
+        self.cli_template = Adw.EntryRow(title=tr("CLI Command Template (Optional Override)"), show_apply_button=True)
+        self.cli_template.connect("apply", lambda *_: self._save_cli_field("cli_command_template", self.cli_template))
+        models.add(self.cli_template)
         self.gemini_model = Adw.EntryRow(title=tr("Gemini Model"), show_apply_button=True)
         self.gemini_model.connect("apply", lambda *_: self._save_model(report=True))
         models.add(self.gemini_model)
@@ -119,10 +151,15 @@ class AiPage(Adw.PreferencesPage):
         return text
 
     def bind_client(self, dbus_client):
-        self.service = AiCompanionService(dbus_client, self.store, self._status_changed, self._transcript_changed)
+        self.service = AiCompanionService(dbus_client, self.store, self._status_changed,
+                                          self._transcript_changed, self._update_quota)
+        self._update_quota(self.service.get_quota_summary())
+        self._quota_timer = GLib.timeout_add_seconds(60, self._refresh_quota)
+        self.preflight_button.set_sensitive(True)
 
     def connection_changed(self, connected):
         self.solve.set_sensitive(connected)
+        self._update_refine_buttons()
 
     def handle_action(self, action):
         if action == "answer_now":
@@ -155,6 +192,10 @@ class AiPage(Adw.PreferencesPage):
             self.status.set_subtitle(tr("Could not load AI Companion keys."))
         self._settings = settings
         self.ai_mode.set_selected(AI_MODES.index(settings["ai_mode"]))
+        self.backend.set_selected(ANSWER_BACKENDS.index(settings["answer_backend"]))
+        self.cli_model.set_text(settings["cli_model"])
+        self.cli_template.set_text(settings["cli_command_template"])
+        self._refresh_backend()
         self.groq_key.set_text(keys["groq_api_key"])
         self.gemini_key.set_text(keys["gemini_api_key"])
         self.gemini_model.set_text(settings["gemini_model"])
@@ -261,15 +302,108 @@ class AiPage(Adw.PreferencesPage):
                 subtitle = tr("{path} · {count} characters loaded").format(path=path, count=count)
         self.context_file_row.set_subtitle(subtitle)
 
+    def _backend_changed(self, index):
+        if self._loading or index >= len(ANSWER_BACKENDS):
+            return
+        previous = self._settings["answer_backend"]
+        if not self._save_setting("answer_backend", ANSWER_BACKENDS[index]):
+            self._loading = True
+            self.backend.set_selected(ANSWER_BACKENDS.index(previous))
+            self._loading = False
+        self._refresh_backend()
+
+    def _save_cli_field(self, key, row):
+        if not self._save_setting(key, row.get_text().strip()):
+            row.set_text(self._settings[key])
+        self._refresh_backend()
+
+    def _refresh_backend(self):
+        api = self._settings["answer_backend"] == "api"
+        for row in (self.gemini_model, self.fallback_model, self.groq_fallback):
+            row.set_visible(api)
+        for row in (self.cli_model, self.cli_template):
+            row.set_visible(not api)
+        self.backend_status.set_visible(not api)
+        self.backend_status.set_tooltip_text(None)
+        if not api:
+            try:
+                CliStreamClient(self._settings).check_ready()
+            except AiError as error:
+                message = str(error)
+                self.backend_status.set_label(tr("Not found") if message == tr("The selected answer CLI was not found.")
+                                              else tr("Check setup"))
+                self.backend_status.set_tooltip_text(message)
+            else:
+                self.backend_status.set_label(tr("Ready"))
+
+    def _refresh_quota(self):
+        self._update_quota(self.service.get_quota_summary())
+        return GLib.SOURCE_CONTINUE
+
+    def _update_quota(self, data):
+        headers = data["groq_headers"]
+        unknown = tr("Unavailable")
+        requests = headers.get("x-ratelimit-remaining-requests", unknown)
+        tokens = headers.get("x-ratelimit-remaining-tokens", unknown)
+        text = tr("Groq remaining: {requests} requests, {tokens} tokens. Audio: {seconds:.1f} s. "
+                  "Gemini: {count} local requests.").format(
+            requests=requests, tokens=tokens,
+            seconds=data["groq_audio_seconds"], count=data["gemini_requests"])
+        self.quota_row.set_subtitle(text)
+
+    def _run_preflight(self):
+        if self._preflight_running:
+            return
+        self._preflight_running = True
+        self.preflight_button.set_sensitive(False)
+        dialog = Adw.Dialog(title=tr("Pre-Flight Check"), content_width=560, content_height=490)
+        toolbar = Adw.ToolbarView()
+        toolbar.add_top_bar(Adw.HeaderBar())
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin_top=16, margin_bottom=16,
+                          margin_start=16, margin_end=16)
+        status = Gtk.Label(label=tr("Running checks…"), xalign=0)
+        content.append(status)
+        checks = Adw.PreferencesGroup()
+        content.append(checks)
+        toolbar.set_content(Gtk.ScrolledWindow(child=content, vexpand=True,
+                                               hscrollbar_policy=Gtk.PolicyType.NEVER))
+        dialog.set_child(toolbar)
+        dialog.present(self.host)
+        closed = False
+
+        def dialog_closed(_dialog):
+            nonlocal closed
+            closed = True
+
+        def step(title, result, detail):
+            if not closed and not self._closed:
+                row = Adw.ActionRow(title=title, subtitle=detail, use_markup=False, subtitle_lines=3)
+                row.add_suffix(Gtk.Label(label=result, valign=Gtk.Align.CENTER))
+                checks.add(row)
+
+        def done():
+            self._preflight_running = False
+            if not self._closed:
+                self.preflight_button.set_sensitive(True)
+                self._refresh_backend()
+                if not closed:
+                    status.set_label(tr("Checks complete."))
+
+        dialog.connect("closed", dialog_closed)
+        run_preflight(self.service.bus, self.store, step, done, on_usage=self.service.record_usage)
+
     def _test_connection(self):
         if self._testing:
             return
+        settings = self._settings
         groq_key, gemini_key = self._keys()
         model = self.gemini_model.get_text().strip()
-        if not all(key and valid_key(key) for key in (groq_key, gemini_key)):
-            self.host.toast(tr("Enter both API keys to test the connection."))
+        api = settings["answer_backend"] == "api"
+        if not groq_key or not valid_key(groq_key) or (api and (not gemini_key or not valid_key(gemini_key))):
+            message = "Enter both API keys to test the connection." if api else "Enter a Groq API key to test the connection."
+            self.host.toast(tr(message))
             return
-        if not valid_model(model):
+        if api and not valid_model(model):
             self.host.toast(tr("Enter a valid Gemini model ID."))
             return
         self._testing = True
@@ -277,14 +411,19 @@ class AiPage(Adw.PreferencesPage):
 
         def run():
             try:
-                test_groq(groq_key)
-                test_gemini(gemini_key, model)
+                with GroqSttClient(groq_key, on_usage=self.service.record_usage) as client:
+                    client.test()
+                if api:
+                    with GeminiStreamClient(gemini_key, on_usage=self.service.record_usage) as client:
+                        client.test(model)
+                else:
+                    CliStreamClient(settings).test()
             except AiError as error:
                 message = str(error)
             except (OSError, RuntimeError, ValueError):
-                message = tr("Could not test the API connections.")
+                message = tr("Could not test the AI provider connections.")
             else:
-                message = tr("Groq and Gemini connections succeeded.")
+                message = tr("Groq and Gemini connections succeeded." if api else "Groq and the answer CLI checks succeeded.")
             GLib.idle_add(self._connection_test_finished, message)
 
         Thread(target=run, daemon=True).start()
@@ -299,7 +438,7 @@ class AiPage(Adw.PreferencesPage):
     def _toggle_listening(self):
         if self.service.running:
             self.service.stop()
-        elif self._save_model() and self._save_fallback_model():
+        elif self._settings["answer_backend"] != "api" or (self._save_model() and self._save_fallback_model()):
             self.service.start()
 
     def _status_changed(self, message):
@@ -311,6 +450,12 @@ class AiPage(Adw.PreferencesPage):
         self.listen.remove_css_class("suggested-action" if running else "destructive-action")
         self.listen.add_css_class("destructive-action" if running else "suggested-action")
         self.answer.set_sensitive(self.service.ready)
+        self._update_refine_buttons()
+
+    def _update_refine_buttons(self):
+        available = bool(self.service and self.service.bus.connected and self.service.latest_answer)
+        for control in self.refine_buttons:
+            control.set_sensitive(available)
 
     def _transcript_changed(self, turns):
         if self._closed:
@@ -321,7 +466,8 @@ class AiPage(Adw.PreferencesPage):
         buffer.set_text("\n".join(lines))
         buffer.place_cursor(buffer.get_end_iter())
         self.transcript.scroll_mark_onscreen(buffer.get_insert())
-        self.clear.set_sensitive(bool(turns))
+        self.clear.set_sensitive(bool(turns) or self.service.has_session_log or bool(self.service.latest_answer))
+        self._update_refine_buttons()
         self._update_export_buttons()
 
     def _update_export_buttons(self):
@@ -381,6 +527,7 @@ class AiPage(Adw.PreferencesPage):
 
     def live_budget(self, data):
         self.service.update_budget(data)
+        self._update_refine_buttons()
 
     def daemon_disconnected(self):
         self.service.stop()
@@ -388,4 +535,7 @@ class AiPage(Adw.PreferencesPage):
 
     def shutdown(self):
         self._closed = True
+        if self._quota_timer:
+            GLib.source_remove(self._quota_timer)
+            self._quota_timer = 0
         self.service.shutdown()

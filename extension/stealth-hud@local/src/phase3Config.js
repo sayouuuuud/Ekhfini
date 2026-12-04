@@ -6,7 +6,7 @@ export const DEFAULT_LAYOUT = {
     alignment: 'center', position_mode: 'top', x_px: null, y_px: null,
     padding_px: {top: 8, bottom: 10, left: 16, right: 16},
     font_size_px: 15, line_height: 1.2, opacity: 0.88, click_through: true,
-    active_note_index: 0, notes_dir: null,
+    active_note_index: 0, notes_dir: null, highlight_keywords: true,
 };
 export const DEFAULT_CAPTURE = {
     save_dir: '~/Pictures/StealthCaptures',
@@ -42,7 +42,7 @@ export function normalizeLayout(value, base = DEFAULT_LAYOUT) {
         !Object.values(result.padding_px).every(n => integer(n, 0, 256)) ||
         !integer(result.font_size_px, 6, 128) || !between(result.line_height, 1, 4) ||
         !between(result.opacity, 0, 1) || typeof result.visible !== 'boolean' ||
-        typeof result.show_on_login !== 'boolean' ||
+        typeof result.show_on_login !== 'boolean' || typeof result.highlight_keywords !== 'boolean' ||
         typeof result.click_through !== 'boolean' || !integer(result.active_note_index, 0, 100000) ||
         (result.notes_dir !== null && !path(result.notes_dir)))
         throw new Error('Invalid teleprompter layout');

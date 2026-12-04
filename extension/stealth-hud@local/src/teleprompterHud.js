@@ -6,6 +6,7 @@ import St from 'gi://St';
 
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
+import {answerLineMarkup, openingLength, wrapMarkup} from './answerMarkup.js';
 import {expandPath, MAX_TEXT, normalizeLayout} from './phase3Config.js';
 import {FONT_FAMILY, textDimensions, wrapText} from './viewportBudget.js';
 
@@ -13,8 +14,6 @@ const BUDGET_DEBOUNCE_MS = 60;
 const MOVE_HANDLE_HEIGHT = 18;
 const RESIZE_HANDLE_HEIGHT = 12;
 const POSITION_KEYS = ['position_mode', 'x_px', 'y_px'];
-const DIM_HEX = '#7c8899';
-const BRIGHT_HEX = '#f5f7fa';
 const INK = new Cogl.Color({red: 245, green: 247, blue: 250, alpha: 255});
 const clamp = (n, min, max) => Math.max(min, Math.min(n, max));
 
@@ -239,18 +238,11 @@ export class TeleprompterHud {
         return true;
     }
 
-    _formatLineMarkup(line, absLine) {
-        if (!this._readProgress)
-            return null;
-        if (absLine < this._readProgress.line)
-            return `<span foreground="${DIM_HEX}">${GLib.markup_escape_text(line, -1)}</span>`;
-        if (absLine > this._readProgress.line)
-            return null;
-        const tokens = line.match(/\S+\s*/g) ?? [];
-        const count = clamp(this._readProgress.words, 0, tokens.length);
-        const readPart = GLib.markup_escape_text(tokens.slice(0, count).join(''), -1);
-        const unreadPart = GLib.markup_escape_text(tokens.slice(count).join(''), -1);
-        return `<span foreground="${DIM_HEX}">${readPart}</span><span foreground="${BRIGHT_HEX}">${unreadPart}</span>`;
+    _formatLineMarkup(line, absLine, opening, highlights) {
+        const progress = this._readProgress;
+        const readWords = !progress || absLine > progress.line ? 0 :
+            absLine === progress.line ? progress.words : Infinity;
+        return answerLineMarkup(line, opening, readWords, highlights);
     }
 
     navigate(action) {
@@ -441,8 +433,19 @@ export class TeleprompterHud {
         this._movePill.set_position(Math.floor((moveWidth - this._movePill.width) / 2),
             Math.floor((moveHeight - this._movePill.height) / 2));
         const card = this._override ?? this._cards[this._index] ?? {title: '', body: ''};
-        const text = [card.title, card.body.replace(/^[ \t]*[-*] +/gm, '• ')].filter(Boolean).join('\n');
-        this._lines = wrapText(context, size.font, size.textWidth, text);
+        const body = card.body.replace(/^[ \t]*[-*] +/gm, '• ');
+        const highlights = this._mode === 'stream' && layout.highlight_keywords;
+        const titleLines = wrapText(context, size.font, size.textWidth, card.title);
+        const opening = highlights ? openingLength(body) : 0;
+        const bodyLines = wrapText(context, size.font, size.textWidth, body,
+            opening ? wrapMarkup(body, opening) : null);
+        this._lines = [...titleLines, ...bodyLines];
+        let offset = 0;
+        const openings = bodyLines.map(line => {
+            const start = body.indexOf(line, offset);
+            offset = start + line.length;
+            return clamp(opening - start, 0, line.length);
+        });
         const rows = size.budget.max_visible_lines;
         const last = Math.max(0, this._lines.length - rows);
         this._line = follow ? last : clamp(this._line, 0, last);
@@ -450,7 +453,10 @@ export class TeleprompterHud {
         for (const [index, line] of this._lines.slice(this._line, this._line + rows).entries()) {
             const actor = new Clutter.Text({text: line, color: INK, single_line_mode: true});
             actor.set_font_description(size.font);
-            const markup = this._formatLineMarkup(line, this._line + index);
+            const absLine = this._line + index;
+            const bodyIndex = absLine - titleLines.length;
+            const markup = this._formatLineMarkup(line, absLine, openings[bodyIndex] ?? 0,
+                highlights && bodyIndex >= 0);
             if (markup !== null)
                 actor.set_markup(markup);
             actor.set_position(0, index * size.lineHeight);

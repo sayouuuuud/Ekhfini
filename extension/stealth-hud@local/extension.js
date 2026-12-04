@@ -278,7 +278,8 @@ export default class StealthHud extends Extension {
     }
 
     requestAiAction(action) {
-        if (this._standby || !['answer_now', 'solve_screen', 'toggle_style'].includes(action))
+        if (this._standby || !['answer_now', 'solve_screen', 'toggle_style', 'refine_shorter',
+            'refine_deeper', 'refine_project_example'].includes(action))
             return false;
         this._dbus?.aiActionRequested(action);
         return true;
