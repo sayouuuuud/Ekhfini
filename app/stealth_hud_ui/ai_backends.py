@@ -15,12 +15,25 @@ from time import monotonic
 from gi.repository import GLib
 
 from .ai_clients import AiError
+from .ai_secrets import active_cli_model
 from .language import tr
 
 try:
     from .ai_cli_local import LOCAL_CLI_PRESETS
 except ImportError:
     LOCAL_CLI_PRESETS = {}
+
+CURATED_GEMINI_MODELS = ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro", "gemini-2.0-flash")
+CURATED_CODEX_MODELS = ("gpt-5.4", "gpt-5.3-codex", "gpt-5.1-codex-mini", "o4-mini")
+CURATED_ANTIGRAVITY_MODELS = (
+    "gemini-4-neon-low",
+    "gemini-4-neon-medium",
+    "gemini-4-neon-high",
+    "gemini-4-carbon-low",
+    "gemini-4-hydrogen-low",
+    "claude-sonnet-5-5-low",
+)
+_MODEL_LIST_CACHE: dict[str, list[str]] = {}
 
 DEFAULT_CLI_PRESETS = {
     "codex_cli": {
@@ -75,6 +88,75 @@ def _resolve_binary(name):
         if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
             return os.path.abspath(candidate)
     return None
+
+
+def _parse_agy_models(stdout: str) -> list[str]:
+    models = []
+    seen = set()
+    for segment in re.split(r"[\r\n]+", stdout or ""):
+        line = segment.strip()
+        if not line or "Fetching available models" in line:
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        token = parts[0]
+        if re.fullmatch(r"[a-z0-9][a-z0-9_.-]{1,127}", token) and token not in seen:
+            seen.add(token)
+            models.append(token)
+    return models
+
+
+def _fallback_antigravity_models():
+    preset = {**DEFAULT_CLI_PRESETS["antigravity_cli"], **LOCAL_CLI_PRESETS.get("antigravity_cli", {})}
+    models = list(CURATED_ANTIGRAVITY_MODELS)
+    default_model = preset.get("default_model", "")
+    if default_model and default_model not in models:
+        models.insert(0, default_model)
+    return models
+
+
+def cached_backend_models(backend) -> list[str]:
+    if backend == "api":
+        return list(CURATED_GEMINI_MODELS)
+    if backend == "codex_cli":
+        return list(CURATED_CODEX_MODELS)
+    if backend == "antigravity_cli":
+        return list(_MODEL_LIST_CACHE.get(backend) or _fallback_antigravity_models())
+    return []
+
+
+def list_backend_models(backend, settings=None, timeout=5, refresh=False) -> list[str]:
+    if backend == "api":
+        return list(CURATED_GEMINI_MODELS)
+    if backend == "codex_cli":
+        return list(CURATED_CODEX_MODELS)
+    if backend == "antigravity_cli":
+        if not refresh and backend in _MODEL_LIST_CACHE:
+            return list(_MODEL_LIST_CACHE[backend])
+        preset = {**DEFAULT_CLI_PRESETS["antigravity_cli"], **LOCAL_CLI_PRESETS.get("antigravity_cli", {})}
+        executable = _resolve_binary(preset["binary"])
+        if executable:
+            try:
+                with tempfile.TemporaryDirectory(prefix="ekhfini-models-") as cwd:
+                    result = subprocess.run(
+                        [executable, "models"],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout,
+                        shell=False,
+                        cwd=cwd,
+                    )
+                if result.returncode == 0:
+                    parsed = _parse_agy_models(result.stdout)
+                    if parsed:
+                        _MODEL_LIST_CACHE[backend] = parsed
+                        return list(parsed)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        return _fallback_antigravity_models()
+    return []
 
 
 def _expand_args(args, values):
@@ -155,7 +237,7 @@ class CliStreamClient:
         self.binary = self.preset["binary"]
         self.args = self.preset["args"]
         self.stdin_prompt = self.preset["stdin_prompt"]
-        self.model = settings.get("cli_model") or self.preset["default_model"]
+        self.model = active_cli_model(settings) or self.preset["default_model"]
         if template := settings.get("cli_command_template"):
             try:
                 self.binary, *self.args = shlex.split(template)

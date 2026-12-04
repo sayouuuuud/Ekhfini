@@ -49,6 +49,18 @@ ChatGPT (Codex CLI)|‏ChatGPT ‏(سطر أوامر Codex)
 Antigravity CLI|سطر أوامر Antigravity
 Custom CLI|أداة سطر أوامر مخصّصة
 CLI Model (Optional)|نموذج سطر الأوامر (اختياري)
+CLI Model|نموذج الأداة
+Custom CLI Model|نموذج أداة مخصّص
+Default (CLI Config)|الافتراضي (إعداد الأداة)
+None (Disabled)|بدون (معطّل)
+Custom…|مخصّص…
+Custom Gemini Model|نموذج Gemini مخصّص
+Custom Fallback Gemini Model|نموذج Gemini احتياطي مخصّص
+Refresh Models|تحديث النماذج
+Refreshing models…|جاري تحديث النماذج…
+CLI model saved.|تم حفظ نموذج الأداة.
+Enter a valid CLI model ID.|أدخل معرّفًا صالحًا لنموذج الأداة.
+Could not refresh CLI models.|تعذّر تحديث قائمة نماذج الأداة.
 CLI Command Template (Optional Override)|قالب أمر التشغيل (تجاوز اختياري)
 Ready|جاهز
 Not found|غير موجود
@@ -146,6 +158,9 @@ Capturing screen for AI…|جاري التقاط الشاشة للذكاء ال�
 Could not capture screen for AI.|تعذّر التقاط الشاشة للذكاء الاصطناعي.
 Could not prepare the screen for Gemini.|تعذّر تجهيز الشاشة لـGemini.
 Save your Gemini API key before solving the screen.|احفظ مفتاح Gemini API قبل تحليل الشاشة.
+Reading screen text…|جاري قراءة نص الشاشة…
+Using Gemini vision for screen image…|استخدام رؤية Gemini لصورة الشاشة…
+No readable text found on screen. Install tesseract or save a Gemini API key.|لم يُعثر على نص مقروء في الشاشة. ثبّت tesseract أو احفظ مفتاح Gemini API.
 Answer style: {style}|أسلوب الإجابة: {style}
 Clear History|امسح السجل
 Recent Transcript|آخر نص مسجّل
@@ -182,10 +197,17 @@ Voice-Follow Auto-Scroll|التمرير التلقائي مع الكلام
 Reading Speed (WPM)|سرعة القراءة (كلمة في الدقيقة)
 Requires Listen to My Mic for Context.|يتطلّب تفعيل الاستماع إلى المايك لإضافة كلامك إلى السياق.
 Interview Context (Role / Resume Notes)|سياق المقابلة (الوظيفة أو ملاحظات السيرة الذاتية)
+Interview Context (Profile & Job Guide)|سياق المقابلة (ملفك الشخصي وتفاصيل الوظيفة)
 Interview Context|سياق المقابلة
 Context File (.md / .txt)|ملف السياق (.md / .txt)
+Candidate Profile & Projects (.md / .txt)|ملف معلوماتك ومشاريعك (.md / .txt)
+Job Description & Guide (.md / .txt)|ملف تفاصيل الوظيفة والتوجيه (.md / .txt)
 Choose File…|اختر ملفًا…
 Choose a Context File|اختر ملف سياق
+Choose Profile & Projects File|اختر ملف معلوماتك ومشاريعك
+Choose Job Description & Guide File|اختر ملف تفاصيل الوظيفة والتوجيه
+Additional Profile Notes|ملاحظات إضافية عنك وعن مشاريعك
+Extra Personal or Project Notes|ملاحظات شخصية أو للمشاريع (اختياري)
 Supported Files|الملفات المدعومة
 All Files|كل الملفات
 Clear|مسح

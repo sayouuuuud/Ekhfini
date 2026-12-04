@@ -3,14 +3,14 @@ from threading import Thread
 
 from gi.repository import Adw, GLib, Gtk
 
-from .ai_backends import CliStreamClient, DEFAULT_CLI_PRESETS
+from .ai_backends import CliStreamClient, DEFAULT_CLI_PRESETS, cached_backend_models, list_backend_models
 from .ai_clients import AiError, GeminiStreamClient, GroqSttClient
 from .ai_companion import AiCompanionService
 from .ai_preflight import run_preflight
 from .ai_prompts import REFINE_MODES
 from .ai_secrets import (
     AI_MODES, ANSWER_BACKENDS, ANSWER_STYLES, AiStore, DEFAULT_AI_SETTINGS, DEFAULT_KEYS,
-    MAX_CONTEXT, read_context_file, valid_key, valid_model,
+    MAX_CONTEXT, active_cli_model, read_context_file, valid_key, valid_model,
 )
 from .language import tr
 from .widgets import button, button_row, choices, choose_file, group, spin, toggle
@@ -26,6 +26,11 @@ class AiPage(Adw.PreferencesPage):
         self.store = AiStore(host.store.directory)
         self.service = None
         self._closed = self._testing = self._preflight_running = False
+        self._refreshing_cli_models = False
+        self._auto_queried_backends = set()
+        self._cli_model_options = []
+        self._gemini_model_options = [*cached_backend_models("api"), "__custom__"]
+        self._fallback_model_options = ["", *cached_backend_models("api"), "__custom__"]
         self._quota_timer = 0
         self._loading = True
 
@@ -96,16 +101,36 @@ class AiPage(Adw.PreferencesPage):
         self.backend_status = Gtk.Label(valign=Gtk.Align.CENTER)
         self.backend_status.add_css_class("dim-label")
         self.backend.add_suffix(self.backend_status)
-        self.cli_model = Adw.EntryRow(title=tr("CLI Model (Optional)"), show_apply_button=True)
-        self.cli_model.connect("apply", lambda *_: self._save_cli_field("cli_model", self.cli_model))
+        self.cli_model_choice = choices(models, tr("CLI Model"), (), self._cli_model_choice_changed)
+        self.cli_models_refresh = Gtk.Button(
+            icon_name="view-refresh-symbolic",
+            valign=Gtk.Align.CENTER,
+            tooltip_text=tr("Refresh Models"),
+        )
+        self.cli_models_refresh.connect("clicked", lambda *_: self._refresh_cli_models_async(silent=False))
+        self.cli_model_choice.add_suffix(self.cli_models_refresh)
+        self.cli_model = Adw.EntryRow(title=tr("Custom CLI Model"), show_apply_button=True)
+        self.cli_model.connect("apply", lambda *_: self._save_cli_model_entry(report=True))
         models.add(self.cli_model)
         self.cli_template = Adw.EntryRow(title=tr("CLI Command Template (Optional Override)"), show_apply_button=True)
         self.cli_template.connect("apply", lambda *_: self._save_cli_field("cli_command_template", self.cli_template))
         models.add(self.cli_template)
-        self.gemini_model = Adw.EntryRow(title=tr("Gemini Model"), show_apply_button=True)
+        self.gemini_model_choice = choices(
+            models,
+            tr("Gemini Model"),
+            tuple(cached_backend_models("api")) + (tr("Custom…"),),
+            self._gemini_model_choice_changed,
+        )
+        self.gemini_model = Adw.EntryRow(title=tr("Custom Gemini Model"), show_apply_button=True)
         self.gemini_model.connect("apply", lambda *_: self._save_model(report=True))
         models.add(self.gemini_model)
-        self.fallback_model = Adw.EntryRow(title=tr("Fallback Gemini Model"), show_apply_button=True)
+        self.fallback_model_choice = choices(
+            models,
+            tr("Fallback Gemini Model"),
+            (tr("None (Disabled)"), *cached_backend_models("api"), tr("Custom…")),
+            self._fallback_model_choice_changed,
+        )
+        self.fallback_model = Adw.EntryRow(title=tr("Custom Fallback Gemini Model"), show_apply_button=True)
         self.fallback_model.connect("apply", lambda *_: self._save_fallback_model(report=True))
         models.add(self.fallback_model)
         self.groq_fallback = toggle(models, tr("Use Groq Backup on Rate Limit"),
@@ -129,13 +154,15 @@ class AiPage(Adw.PreferencesPage):
         self.reading_wpm = spin(models, tr("Reading Speed (WPM)"), 90, 220, 1,
                                 lambda value: self._save_setting("reading_wpm", int(value)))
 
-        context = group(self, tr("Interview Context (Role / Resume Notes)"))
-        self.context_file_row, _ = button_row(context, tr("Context File (.md / .txt)"),
-                                              tr("Choose File…"), self._choose_context_file)
-        self.clear_context_file = button(tr("Clear"), lambda: self._set_context_file(None))
-        self.context_file_row.add_suffix(self.clear_context_file)
-        self.context = self._text_area(context, tr("Interview Context"), 100)
-        button_row(context, tr("Role and Resume Notes"), tr("Save Context"), self._save_context)
+        context = group(self, tr("Interview Context (Profile & Job Guide)"))
+        self.context_file_row, self.clear_context_file = self._add_context_file_row(
+            context, "context_file", tr("Candidate Profile & Projects (.md / .txt)"),
+            tr("Choose Profile & Projects File"))
+        self.job_context_file_row, self.clear_job_context_file = self._add_context_file_row(
+            context, "job_context_file", tr("Job Description & Guide (.md / .txt)"),
+            tr("Choose Job Description & Guide File"))
+        self.context = self._text_area(context, tr("Additional Profile Notes"), 100)
+        button_row(context, tr("Extra Personal or Project Notes"), tr("Save Context"), self._save_context)
         self._load()
 
     @staticmethod
@@ -193,13 +220,11 @@ class AiPage(Adw.PreferencesPage):
         self._settings = settings
         self.ai_mode.set_selected(AI_MODES.index(settings["ai_mode"]))
         self.backend.set_selected(ANSWER_BACKENDS.index(settings["answer_backend"]))
-        self.cli_model.set_text(settings["cli_model"])
         self.cli_template.set_text(settings["cli_command_template"])
+        self._sync_api_model_controls()
         self._refresh_backend()
         self.groq_key.set_text(keys["groq_api_key"])
         self.gemini_key.set_text(keys["gemini_api_key"])
-        self.gemini_model.set_text(settings["gemini_model"])
-        self.fallback_model.set_text(settings["fallback_gemini_model"])
         self.groq_fallback.set_active(settings["groq_fallback_enabled"])
         self.answer_style.set_selected(ANSWER_STYLES.index(settings["answer_style"]))
         self.groq_model.set_selected(STT_MODELS.index(settings["groq_stt_model"]))
@@ -211,7 +236,7 @@ class AiPage(Adw.PreferencesPage):
         self.reading_wpm.set_value(settings["reading_wpm"])
         self.reading_wpm.set_sensitive(settings["voice_follow_enabled"])
         self.context.get_buffer().set_text(settings["interview_context"])
-        self._refresh_context_file()
+        self._refresh_context_files()
         self._loading = False
 
     def _keys(self):
@@ -251,8 +276,13 @@ class AiPage(Adw.PreferencesPage):
             return False
         return True
 
+    def _selected_gemini_model(self):
+        if self.gemini_model.get_visible():
+            return self.gemini_model.get_text().strip()
+        return self._settings["gemini_model"]
+
     def _save_model(self, report=False):
-        model = self.gemini_model.get_text().strip()
+        model = self._selected_gemini_model()
         if not valid_model(model):
             self.host.toast(tr("Enter a valid Gemini model ID."))
             return False
@@ -262,7 +292,7 @@ class AiPage(Adw.PreferencesPage):
         return saved
 
     def _save_fallback_model(self, report=False):
-        model = self.fallback_model.get_text().strip()
+        model = self.fallback_model.get_text().strip() if self.fallback_model.get_visible() else self._settings["fallback_gemini_model"]
         if model and not valid_model(model):
             self.host.toast(tr("Enter a valid Gemini model ID."))
             return False
@@ -270,6 +300,50 @@ class AiPage(Adw.PreferencesPage):
         if saved and report:
             self.host.toast(tr("Fallback model saved."))
         return saved
+
+    def _sync_api_model_controls(self):
+        was_loading = self._loading
+        self._loading = True
+        try:
+            gem = self._settings["gemini_model"]
+            if gem in self._gemini_model_options[:-1]:
+                self.gemini_model_choice.set_selected(self._gemini_model_options.index(gem))
+            else:
+                self.gemini_model_choice.set_selected(len(self._gemini_model_options) - 1)
+            self.gemini_model.set_text(gem)
+
+            fb = self._settings["fallback_gemini_model"]
+            if fb in self._fallback_model_options[:-1]:
+                self.fallback_model_choice.set_selected(self._fallback_model_options.index(fb))
+            else:
+                self.fallback_model_choice.set_selected(len(self._fallback_model_options) - 1)
+            self.fallback_model.set_text(fb)
+        finally:
+            self._loading = was_loading
+
+    def _gemini_model_choice_changed(self, index):
+        if self._loading or index >= len(self._gemini_model_options):
+            return
+        choice = self._gemini_model_options[index]
+        if choice == "__custom__":
+            self.gemini_model.set_text(self._settings["gemini_model"])
+            self._refresh_backend_visibility()
+            return
+        if self._save_setting("gemini_model", choice):
+            self.gemini_model.set_text(choice)
+        self._refresh_backend_visibility()
+
+    def _fallback_model_choice_changed(self, index):
+        if self._loading or index >= len(self._fallback_model_options):
+            return
+        choice = self._fallback_model_options[index]
+        if choice == "__custom__":
+            self.fallback_model.set_text(self._settings["fallback_gemini_model"])
+            self._refresh_backend_visibility()
+            return
+        if self._save_setting("fallback_gemini_model", choice):
+            self.fallback_model.set_text(choice)
+        self._refresh_backend_visibility()
 
     def _save_context(self):
         buffer = self.context.get_buffer()
@@ -279,28 +353,39 @@ class AiPage(Adw.PreferencesPage):
         elif self._save_setting("interview_context", context):
             self.host.toast(tr("Interview context saved."))
 
-    def _choose_context_file(self):
-        choose_file(self.host, self._settings["context_file"], self._set_context_file,
-                    tr("Choose a Context File"), ("*.md", "*.txt"))
+    def _add_context_file_row(self, container, key, title, chooser_title):
+        row, _ = button_row(container, title, tr("Choose File…"),
+                            lambda: self._choose_context_file(key, chooser_title))
+        clear_btn = button(tr("Clear"), lambda: self._set_context_file(key, None))
+        row.add_suffix(clear_btn)
+        return row, clear_btn
 
-    def _set_context_file(self, path):
-        if self._save_setting("context_file", path):
-            self._refresh_context_file()
+    def _choose_context_file(self, key, title):
+        choose_file(self.host, self._settings[key], lambda path: self._set_context_file(key, path),
+                    title, ("*.md", "*.txt"))
 
-    def _refresh_context_file(self):
-        path = self._settings["context_file"]
-        self.clear_context_file.set_sensitive(path is not None)
-        self.context_file_row.set_tooltip_text(path)
-        if path is None:
-            subtitle = tr("No file selected")
-        else:
-            try:
-                count = len(read_context_file(path))
-            except ValueError as error:
-                subtitle = f"{path}\n{error}"
+    def _set_context_file(self, key, path):
+        if self._save_setting(key, path):
+            self._refresh_context_files()
+
+    def _refresh_context_files(self):
+        for key, row, clear_btn in (
+            ("context_file", self.context_file_row, self.clear_context_file),
+            ("job_context_file", self.job_context_file_row, self.clear_job_context_file),
+        ):
+            path = self._settings[key]
+            clear_btn.set_sensitive(path is not None)
+            row.set_tooltip_text(path)
+            if path is None:
+                subtitle = tr("No file selected")
             else:
-                subtitle = tr("{path} · {count} characters loaded").format(path=path, count=count)
-        self.context_file_row.set_subtitle(subtitle)
+                try:
+                    count = len(read_context_file(path))
+                except ValueError as error:
+                    subtitle = f"{path}\n{error}"
+                else:
+                    subtitle = tr("{path} · {count} characters loaded").format(path=path, count=count)
+            row.set_subtitle(subtitle)
 
     def _backend_changed(self, index):
         if self._loading or index >= len(ANSWER_BACKENDS):
@@ -317,24 +402,143 @@ class AiPage(Adw.PreferencesPage):
             row.set_text(self._settings[key])
         self._refresh_backend()
 
-    def _refresh_backend(self):
-        api = self._settings["answer_backend"] == "api"
-        for row in (self.gemini_model, self.fallback_model, self.groq_fallback):
-            row.set_visible(api)
-        for row in (self.cli_model, self.cli_template):
-            row.set_visible(not api)
-        self.backend_status.set_visible(not api)
-        self.backend_status.set_tooltip_text(None)
-        if not api:
-            try:
-                CliStreamClient(self._settings).check_ready()
-            except AiError as error:
-                message = str(error)
-                self.backend_status.set_label(tr("Not found") if message == tr("The selected answer CLI was not found.")
-                                              else tr("Check setup"))
-                self.backend_status.set_tooltip_text(message)
+    def _save_cli_model_value(self, backend, value):
+        try:
+            self._settings = self.store.save_settings({"cli_models": {backend: value}, "cli_model": ""})
+        except (OSError, ValueError):
+            self.host.toast(tr("Enter a valid CLI model ID."))
+            return False
+        return True
+
+    def _save_cli_model_entry(self, report=False):
+        backend = self._settings["answer_backend"]
+        if backend == "api":
+            return True
+        value = self.cli_model.get_text().strip()
+        if not self._save_cli_model_value(backend, value):
+            self.cli_model.set_text(active_cli_model(self._settings))
+            return False
+        if report:
+            self.host.toast(tr("CLI model saved."))
+        self._refresh_backend_status()
+        return True
+
+    def _cli_model_choice_changed(self, index):
+        if self._loading or index >= len(self._cli_model_options):
+            return
+        backend = self._settings["answer_backend"]
+        if backend == "api":
+            return
+        choice = self._cli_model_options[index]
+        if choice == "__custom__":
+            self.cli_model.set_text(active_cli_model(self._settings))
+            self.cli_model.set_visible(True)
+            return
+        if self._save_cli_model_value(backend, choice):
+            self.cli_model.set_text(choice)
+            self.cli_model.set_visible(False)
+        self._refresh_backend_status()
+
+    def _populate_cli_models(self, models=None):
+        backend = self._settings["answer_backend"]
+        if backend in ("api", "custom_cli"):
+            self._cli_model_options = []
+            self.cli_model.set_text(active_cli_model(self._settings))
+            return
+        discovered = list(models) if models is not None else cached_backend_models(backend)
+        saved = active_cli_model(self._settings)
+        self._cli_model_options = ["", *discovered, "__custom__"]
+        labels = [tr("Default (CLI Config)"), *discovered, tr("Custom…")]
+        was_loading = self._loading
+        self._loading = True
+        try:
+            self.cli_model_choice.set_model(Gtk.StringList.new(labels))
+            if not saved:
+                self.cli_model_choice.set_selected(0)
+            elif saved in discovered:
+                self.cli_model_choice.set_selected(self._cli_model_options.index(saved))
             else:
-                self.backend_status.set_label(tr("Ready"))
+                self.cli_model_choice.set_selected(len(self._cli_model_options) - 1)
+            self.cli_model.set_text(saved)
+        finally:
+            self._loading = was_loading
+
+    def _refresh_cli_models_async(self, *, silent=False):
+        backend = self._settings["answer_backend"]
+        if backend != "antigravity_cli" or self._refreshing_cli_models:
+            return
+        self._refreshing_cli_models = True
+        self.cli_models_refresh.set_sensitive(False)
+        settings_snapshot = self._settings.copy()
+        if not silent:
+            self.backend_status.set_label(tr("Refreshing models…"))
+
+        def worker():
+            models = list_backend_models(backend, settings_snapshot, refresh=not silent)
+            GLib.idle_add(self._cli_models_refreshed, backend, models, silent)
+
+        Thread(target=worker, daemon=True).start()
+
+    def _cli_models_refreshed(self, backend, models, silent):
+        self._refreshing_cli_models = False
+        if self._closed:
+            return GLib.SOURCE_REMOVE
+        self.cli_models_refresh.set_sensitive(True)
+        if self._settings["answer_backend"] == backend:
+            self._populate_cli_models(models)
+            self._refresh_backend_visibility()
+            self._refresh_backend_status()
+            if not silent and not models:
+                self.host.toast(tr("Could not refresh CLI models."))
+        return GLib.SOURCE_REMOVE
+
+    def _refresh_backend_visibility(self):
+        backend = self._settings["answer_backend"]
+        api = backend == "api"
+        self.gemini_model_choice.set_visible(api)
+        self.fallback_model_choice.set_visible(api)
+        self.groq_fallback.set_visible(api)
+        gemini_custom = api and self.gemini_model_choice.get_selected() == len(self._gemini_model_options) - 1
+        fallback_custom = api and self.fallback_model_choice.get_selected() == len(self._fallback_model_options) - 1
+        self.gemini_model.set_visible(gemini_custom)
+        self.fallback_model.set_visible(fallback_custom)
+
+        has_cli_dropdown = backend in ("codex_cli", "antigravity_cli")
+        self.cli_model_choice.set_visible(has_cli_dropdown)
+        self.cli_models_refresh.set_visible(backend == "antigravity_cli")
+        cli_custom = (
+            backend == "custom_cli"
+            or (has_cli_dropdown and self.cli_model_choice.get_selected() == len(self._cli_model_options) - 1)
+        )
+        self.cli_model.set_visible(cli_custom)
+        self.cli_template.set_visible(not api)
+        self.backend_status.set_visible(not api)
+
+    def _refresh_backend_status(self):
+        self.backend_status.set_tooltip_text(None)
+        if self._settings["answer_backend"] == "api":
+            return
+        try:
+            CliStreamClient(self._settings).check_ready()
+        except AiError as error:
+            message = str(error)
+            self.backend_status.set_label(tr("Not found") if message == tr("The selected answer CLI was not found.")
+                                          else tr("Check setup"))
+            self.backend_status.set_tooltip_text(message)
+        else:
+            self.backend_status.set_label(tr("Ready"))
+
+    def _refresh_backend(self):
+        backend = self._settings["answer_backend"]
+        if backend == "api":
+            self._sync_api_model_controls()
+        else:
+            self._populate_cli_models()
+            if backend == "antigravity_cli" and backend not in self._auto_queried_backends:
+                self._auto_queried_backends.add(backend)
+                self._refresh_cli_models_async(silent=True)
+        self._refresh_backend_visibility()
+        self._refresh_backend_status()
 
     def _refresh_quota(self):
         self._update_quota(self.service.get_quota_summary())
@@ -397,7 +601,7 @@ class AiPage(Adw.PreferencesPage):
             return
         settings = self._settings
         groq_key, gemini_key = self._keys()
-        model = self.gemini_model.get_text().strip()
+        model = self._selected_gemini_model()
         api = settings["answer_backend"] == "api"
         if not groq_key or not valid_key(groq_key) or (api and (not gemini_key or not valid_key(gemini_key))):
             message = "Enter both API keys to test the connection." if api else "Enter a Groq API key to test the connection."
@@ -438,7 +642,10 @@ class AiPage(Adw.PreferencesPage):
     def _toggle_listening(self):
         if self.service.running:
             self.service.stop()
-        elif self._settings["answer_backend"] != "api" or (self._save_model() and self._save_fallback_model()):
+        elif self._settings["answer_backend"] == "api":
+            if self._save_model() and self._save_fallback_model():
+                self.service.start()
+        elif not self.cli_model.get_visible() or self._save_cli_model_entry():
             self.service.start()
 
     def _status_changed(self, message):

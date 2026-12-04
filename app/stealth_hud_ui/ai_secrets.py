@@ -14,11 +14,15 @@ from gi.repository import GLib
 
 from .language import tr
 
+CLI_BACKENDS = ("codex_cli", "antigravity_cli", "custom_cli")
+ANSWER_BACKENDS = ("api", *CLI_BACKENDS)
+
 DEFAULT_AI_SETTINGS = {
     "ai_mode": "interview",
     "answer_backend": "api",
     "cli_command_template": "",
     "cli_model": "",
+    "cli_models": {backend: "" for backend in CLI_BACKENDS},
     "gemini_model": "gemini-2.5-flash",
     "fallback_gemini_model": "gemini-2.5-flash-lite",
     "groq_fallback_enabled": True,
@@ -36,13 +40,13 @@ DEFAULT_AI_SETTINGS = {
     "max_history_turns": 12,
     "interview_context": "",
     "context_file": None,
+    "job_context_file": None,
 }
 DEFAULT_KEYS = {"groq_api_key": "", "gemini_api_key": ""}
 MAX_CONTEXT = 24576
 MAX_CONTEXT_BYTES = 512 * 1024
 ANSWER_STYLES = ("concise", "star", "technical")
 AI_MODES = ("interview", "assessment")
-ANSWER_BACKENDS = ("api", "codex_cli", "antigravity_cli", "custom_cli")
 GROQ_RATE_HEADERS = tuple(f"x-ratelimit-{field}-{unit}"
                          for unit in ("requests", "tokens")
                          for field in ("remaining", "limit", "reset"))
@@ -100,17 +104,44 @@ def read_context_file(path, max_chars=MAX_CONTEXT) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")[:max_chars].rstrip()
 
 
+def _valid_cli_model_name(model):
+    if not isinstance(model, str) or len(model) > 128 or model.startswith("-") or any(ord(char) < 32 for char in model):
+        return False
+    try:
+        model.encode("utf-8")
+    except UnicodeError:
+        return False
+    return True
+
+
+def active_cli_model(settings):
+    backend = settings.get("answer_backend", "api")
+    if backend == "api":
+        return ""
+    cli_models = settings.get("cli_models")
+    if isinstance(cli_models, dict):
+        selected = cli_models.get(backend, "")
+        if isinstance(selected, str) and selected:
+            return selected
+        if any(isinstance(v, str) and v for v in cli_models.values()):
+            return ""
+    legacy = settings.get("cli_model", "")
+    return legacy if isinstance(legacy, str) else ""
+
+
 def _valid_cli_settings(settings):
     template = settings["cli_command_template"]
     model = settings["cli_model"]
+    cli_models = settings.get("cli_models")
     if (settings["answer_backend"] not in ANSWER_BACKENDS
             or not isinstance(template, str) or len(template) > 4096 or "\0" in template
-            or not isinstance(model, str) or len(model) > 128 or model.startswith("-")
-            or any(ord(char) < 32 for char in model)):
+            or not _valid_cli_model_name(model)
+            or not isinstance(cli_models, dict)
+            or not set(cli_models).issubset(CLI_BACKENDS)
+            or not all(_valid_cli_model_name(value) for value in cli_models.values())):
         return False
     try:
         template.encode("utf-8")
-        model.encode("utf-8")
         return not template or bool(shlex.split(template))
     except (ValueError, UnicodeError):
         return False
@@ -143,6 +174,7 @@ def _validate_settings(settings):
         and isinstance(settings["interview_context"], str)
         and len(settings["interview_context"]) <= MAX_CONTEXT
         and _valid_context_path(settings["context_file"])
+        and _valid_context_path(settings["job_context_file"])
     )
 
 
@@ -193,13 +225,32 @@ class AiStore:
         self._write(self.secrets_path, keys)
 
     def load_settings(self):
-        settings = self._load(self.settings_path, DEFAULT_AI_SETTINGS)
+        try:
+            with self.settings_path.open(encoding="utf-8") as stream:
+                raw = json.load(stream)
+        except FileNotFoundError:
+            raw = {}
+        if not isinstance(raw, dict):
+            raise ValueError("Invalid AI Companion file")
+        defaults = {**DEFAULT_AI_SETTINGS, "cli_models": DEFAULT_AI_SETTINGS["cli_models"].copy()}
+        settings = {**defaults, **raw}
+        raw_models = raw.get("cli_models")
+        merged_models = {**DEFAULT_AI_SETTINGS["cli_models"], **(raw_models if isinstance(raw_models, dict) else {})}
+        if "cli_models" not in raw and isinstance(raw.get("cli_model"), str) and raw["cli_model"]:
+            backend = settings.get("answer_backend", "api")
+            if backend in merged_models:
+                merged_models[backend] = raw["cli_model"]
+        settings["cli_models"] = merged_models
         if not _validate_settings(settings):
             raise ValueError("Invalid AI Companion settings")
         return settings
 
     def save_settings(self, patch):
-        settings = {**self.load_settings(), **patch}
+        current = self.load_settings()
+        patch = dict(patch)
+        if isinstance(patch.get("cli_models"), dict):
+            patch["cli_models"] = {**current["cli_models"], **patch["cli_models"]}
+        settings = {**current, **patch}
         if not _validate_settings(settings):
             raise ValueError("Invalid AI Companion settings")
         self._write(self.settings_path, settings)

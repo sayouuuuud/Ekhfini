@@ -2,7 +2,9 @@
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
+import subprocess
 
 import gi
 gi.require_version("GdkPixbuf", "2.0")
@@ -52,3 +54,49 @@ def compress_screen_image(png_bytes: bytes) -> tuple[bytes, str]:
     except GLib.Error:
         pass
     return png_bytes, "image/png"
+
+
+def _tesseract_langs(tesseract_bin: str, timeout: float) -> str:
+    try:
+        probe = subprocess.run(
+            [tesseract_bin, "--list-langs"],
+            capture_output=True,
+            timeout=min(2.0, timeout),
+            shell=False,
+        )
+        if probe.returncode == 0:
+            available = {
+                line.strip()
+                for line in probe.stdout.decode("utf-8", errors="replace").splitlines()
+                if line.strip()
+            }
+            if "ara" in available and "eng" in available:
+                return "eng+ara"
+            if "ara" in available:
+                return "ara"
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return "eng"
+
+
+def extract_screen_text(png_bytes: bytes, timeout: float = 4.0) -> str:
+    tesseract_bin = shutil.which("tesseract")
+    if not tesseract_bin or not png_bytes:
+        return ""
+    langs = _tesseract_langs(tesseract_bin, timeout)
+    try:
+        result = subprocess.run(
+            [tesseract_bin, "stdin", "stdout", "-l", langs, "--psm", "6"],
+            input=png_bytes,
+            capture_output=True,
+            timeout=timeout,
+            shell=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    if result.returncode != 0:
+        return ""
+    text = result.stdout.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    lines = [line.rstrip() for line in text.splitlines()]
+    cleaned = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+    return cleaned[:8000]

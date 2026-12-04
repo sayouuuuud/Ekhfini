@@ -4,6 +4,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import datetime
 from queue import Empty, Full, Queue
+import shutil
 from threading import Event, Lock, Thread
 from time import monotonic
 import uuid
@@ -13,11 +14,13 @@ from gi.repository import GLib
 from .ai_audio import FRAME_MS, PipeWireDeviceWatcher, PipeWireVadListener, resolve_capture_targets
 from .ai_backends import CliStreamClient
 from .ai_clients import AiError, GeminiStreamClient, GroqChatClient, GroqSttClient
+from .ai_memory import InterviewMemory, append_coalesced_turn
 from .ai_prompts import (
     MAX_TRANSCRIPT_CHARS,
     REFINE_MODES,
     answer_max_tokens,
     build_refine_prompt,
+    build_screen_ocr_prompt,
     build_screen_prompt,
     build_system_prompt,
     gemini_contents,
@@ -36,7 +39,7 @@ from .ai_transcript import (
     redact_secrets,
     save_markdown,
 )
-from .ai_vision import compress_screen_image, read_ai_capture
+from .ai_vision import compress_screen_image, extract_screen_text, read_ai_capture
 from .language import tr
 from .voice_scroll import TranscriptWordFollower
 from .vosk_engine import VoskWordStream, vosk_available
@@ -93,6 +96,7 @@ class _Session:
     vosk_stream: VoskWordStream | None = None
     vosk_grammar_words: list[str] = field(default_factory=list)
     recent_candidate_utterances: deque = field(default_factory=lambda: deque(maxlen=8))
+    last_interviewer_utterance: tuple[float, str] | None = None
     targets: dict = field(default_factory=dict)
     watcher: PipeWireDeviceWatcher | None = None
     rebind_lock: Lock = field(default_factory=Lock)
@@ -129,6 +133,7 @@ class AiCompanionService:
         self.current_stream_text = ""
         self._history = deque()
         self._session_log = deque(maxlen=MAX_SESSION_LOG)
+        self._memory = InterviewMemory(store.directory, redact_fn=self._redact_keys)
         self._review_generation = 0
         self._review_cancel = Event()
         self._session = self._answer = None
@@ -150,6 +155,10 @@ class AiCompanionService:
     @property
     def has_session_log(self):
         return bool(self._session_log)
+
+    @property
+    def memory_path(self):
+        return self._memory.path
 
     @property
     def latest_answer(self):
@@ -279,18 +288,20 @@ class AiCompanionService:
         except AiError as error:
             self.on_status_change(str(error))
             return
-        if path := settings.get("context_file"):
-            try:
-                read_context_file(path)
-            except ValueError as error:
-                self.on_status_change(str(error))
-                return
+        for key in ("context_file", "job_context_file"):
+            if path := settings.get(key):
+                try:
+                    read_context_file(path)
+                except ValueError as error:
+                    self.on_status_change(str(error))
+                    return
         if self._vision_session is not None:
             self._vision_session.stopped.set()
             self._vision_session = None
             self._cancel_answer()
         self._history = deque(maxlen=settings["max_history_turns"])
         self._session_log.clear()
+        self._memory.reset()
         self._review_cancel.set()
         self._review_generation += 1
         self.on_transcript_update([])
@@ -332,11 +343,13 @@ class AiCompanionService:
             session.watcher.stop()
         for listener in session.listeners.values():
             listener.stop()
+        self._memory.finish_session()
         self.on_status_change(tr("Idle"))
 
     def shutdown(self):
         self._closed = True
         self._review_cancel.set()
+        self._memory.close()
         self.stop()
         if self._vision_session:
             self._vision_session.stopped.set()
@@ -616,17 +629,56 @@ class AiCompanionService:
                 return
         if text:
             if speaker == "Candidate":
+                now = monotonic()
                 words = normalize_words(text)
                 if words:
-                    session.recent_candidate_utterances.append((monotonic(), set(words), " ".join(words)))
-            self._history.append({"speaker": speaker, "text": text})
+                    session.recent_candidate_utterances.append((now, set(words), " ".join(words)))
+                    if mode == "interview":
+                        self._retract_late_interviewer_echo(session, now, words)
+            elif speaker == "Interviewer":
+                session.last_interviewer_utterance = (monotonic(), text)
+            append_coalesced_turn(self._history, speaker, text)
             self._log_turn("You" if speaker == "Candidate" else speaker, text)
+            if mode == "interview":
+                self._memory.record(
+                    speaker,
+                    text,
+                    groq_key=session.keys.get("groq_api_key", ""),
+                    groq_model=session.settings.get("groq_chat_model", "openai/gpt-oss-20b"),
+                )
             self.on_transcript_update(list(self._history))
         if (text and speaker == "Interviewer" and mode == "interview"
                 and session.settings["trigger_mode"] == "auto" and not session.awaiting_manual):
             self._request_answer(session)
         elif self._answer is None:
             self.on_status_change(tr("Listening…"))
+
+    def _retract_late_interviewer_echo(self, session, now, candidate_words):
+        last = session.last_interviewer_utterance
+        if last is None:
+            return
+        iv_ts, iv_text = last
+        if now - iv_ts > 5.0:
+            return
+        probe = deque([(now, set(candidate_words), " ".join(candidate_words))])
+        if not is_candidate_echo(iv_text, probe, now=now):
+            return
+        session.last_interviewer_utterance = None
+        cleaned = iv_text.strip()
+        if self._history and self._history[-1]["speaker"] == "Interviewer":
+            if self._history[-1]["text"] == cleaned:
+                self._history.pop()
+            elif self._history[-1]["text"].endswith(" " + cleaned):
+                self._history[-1] = {
+                    "speaker": "Interviewer",
+                    "text": self._history[-1]["text"][:-(len(cleaned) + 1)].rstrip(),
+                }
+        if (self._session_log and self._session_log[-1]["speaker"] == "Interviewer"
+                and self._session_log[-1]["text"] == cleaned):
+            self._session_log.pop()
+        self._memory.drop_recent_interviewer_echo(cleaned)
+        if self._answer is not None:
+            self._cancel_answer()
 
     def answer_now(self):
         if not self.ready:
@@ -656,6 +708,7 @@ class AiCompanionService:
         self._cancel_answer()
         self._history.clear()
         self._session_log.clear()
+        self._memory.reset()
         self.current_stream_id, self.current_stream_text = None, ""
         self._review_cancel.set()
         self._review_generation += 1
@@ -664,6 +717,7 @@ class AiCompanionService:
             self._session.history_generation += 1
             self._session.awaiting_manual = False
             self._session.recent_candidate_utterances.clear()
+            self._session.last_interviewer_utterance = None
             for listener in self._session.listeners.values():
                 listener.clear()
             if self.ready:
@@ -695,7 +749,8 @@ class AiCompanionService:
             self.on_status_change(str(error))
             return
         session.settings["ai_mode"] = mode
-        prompt = build_system_prompt(self.budget, context, settings["answer_style"], mode=mode)
+        memory = self._memory.prompt_context(len(self._history)) if mode == "interview" else ""
+        prompt = build_system_prompt(self.budget, context, settings["answer_style"], mode=mode, session_memory=memory)
         self._queue_answer(settings, session.keys, cli, prompt, list(self._history))
 
     def refine_last_answer(self, mode):
@@ -715,7 +770,9 @@ class AiCompanionService:
         except OSError:
             self.on_status_change(tr("Could not load AI Companion settings or keys."))
             return
-        prompt, history = build_refine_prompt(mode, previous, self.budget, context, settings["ai_mode"])
+        memory = self._memory.prompt_context(len(self._history)) if settings["ai_mode"] == "interview" else ""
+        prompt, history = build_refine_prompt(mode, previous, self.budget, context, settings["ai_mode"],
+                                              session_memory=memory)
         self._queue_answer(settings, keys, cli, prompt, history,
                            style="technical" if mode == "deeper" else "concise")
 
@@ -751,7 +808,10 @@ class AiCompanionService:
         try:
             settings = self.store.load_settings()
             keys = self.store.load_secrets()
-            cli = self._answer_backend(settings, keys, vision=True)
+            cli = self._answer_backend(settings, keys, vision=False)
+            if (cli is not None and not cli.supports_vision
+                    and not shutil.which("tesseract") and not keys.get("gemini_api_key")):
+                raise AiError(tr("The selected answer CLI does not support screen images."))
         except AiError as error:
             self.on_status_change(str(error))
             return
@@ -781,9 +841,41 @@ class AiCompanionService:
                 return
             if self._closed or not self.bus.connected:
                 return
-            image = compress_screen_image(png) if cli is None else (png, "image/png")
-            prompt, history = build_screen_prompt(self.budget, context, settings["answer_style"], mode)
-            self._queue_answer(settings, keys, cli, prompt, history, image=image)
+            memory = self._memory.prompt_context(len(self._history)) if mode == "interview" else ""
+            if cli is None or cli.supports_vision:
+                image = compress_screen_image(png) if cli is None else (png, "image/png")
+                prompt, history = build_screen_prompt(self.budget, context, settings["answer_style"], mode,
+                                                      session_memory=memory)
+                self._queue_answer(settings, keys, cli, prompt, history, image=image)
+                return
+
+            self.on_status_change(tr("Reading screen text…"))
+
+            def deliver(screen_text):
+                if self._closed or not self.bus.connected:
+                    return GLib.SOURCE_REMOVE
+                if len("".join(screen_text.split())) >= 12:
+                    prompt, history = build_screen_ocr_prompt(
+                        screen_text, self.budget, context, settings["answer_style"], mode, session_memory=memory
+                    )
+                    self._queue_answer(settings, keys, cli, prompt, history, image=None)
+                elif keys.get("gemini_api_key"):
+                    self.on_status_change(tr("Using Gemini vision for screen image…"))
+                    image = compress_screen_image(png)
+                    prompt, history = build_screen_prompt(self.budget, context, settings["answer_style"], mode,
+                                                          session_memory=memory)
+                    self._queue_answer(settings, keys, None, prompt, history, image=image)
+                else:
+                    self.on_status_change(
+                        tr("No readable text found on screen. Install tesseract or save a Gemini API key.")
+                    )
+                return GLib.SOURCE_REMOVE
+
+            def run_ocr():
+                screen_text = extract_screen_text(png)
+                GLib.idle_add(deliver, screen_text)
+
+            Thread(target=run_ocr, daemon=True).start()
 
         self.bus.call("CaptureForAi", callback=captured, timeout=10000)
 
@@ -928,7 +1020,10 @@ class AiCompanionService:
                     self._finish_answer(session, answer, tr("The Teleprompter could not display the answer."))
                 elif method == "AppendStreamChunk" and args[-1]:
                     if self.current_stream_text.strip():
-                        self._log_turn("AI Answer", self.current_stream_text.strip())
+                        final_text = self.current_stream_text.strip()
+                        self._log_turn("AI Answer", final_text)
+                        if session.settings.get("ai_mode", "interview") == "interview":
+                            self._memory.record("AI Suggestion", final_text)
                         self.on_transcript_update(list(self._history))
                     self._answer = None
                     self.on_status_change(tr("Listening…") if self.running else tr("Idle"))
