@@ -2,238 +2,42 @@
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
-import os
-from pathlib import Path
-import re
-import stat
 from queue import Empty, Full, Queue
-import tempfile
 from threading import Event, Lock, Thread
 from time import monotonic
 import uuid
 
-from gi.repository import GdkPixbuf, GLib
+from gi.repository import GLib
 
-from .ai_audio import FRAME_BYTES, FRAME_MS, PipeWireDeviceWatcher, PipeWireVadListener, pcm_rms, resolve_capture_targets
+from .ai_audio import FRAME_MS, PipeWireDeviceWatcher, PipeWireVadListener, resolve_capture_targets
 from .ai_clients import AiError, GeminiStreamClient, GroqChatClient, GroqSttClient
-from .ai_secrets import AI_MODES, ANSWER_STYLES, MAX_CONTEXT, read_context_file
+from .ai_prompts import (
+    MAX_TRANSCRIPT_CHARS,
+    answer_max_tokens,
+    build_screen_prompt,
+    build_system_prompt,
+    gemini_contents,
+    groq_messages,
+    interview_context,
+    is_backchannel,
+    is_candidate_echo,
+    normalize_words,
+    silence_hallucination,
+)
+from .ai_secrets import AI_MODES, ANSWER_STYLES, read_context_file
+from .ai_transcript import (
+    MAX_SESSION_LOG,
+    format_transcript_markdown,
+    generate_review_text,
+    redact_secrets,
+    save_markdown,
+)
+from .ai_vision import compress_screen_image, read_ai_capture
 from .language import tr
 from .voice_scroll import TranscriptWordFollower
 from .vosk_engine import VoskWordStream, vosk_available
 
-MAX_TRANSCRIPT_CHARS = 2000
 MAX_HUD_CHARS = 32768
-MAX_SESSION_LOG = 500
-MAX_REVIEW_CHARS = 32000
-DEFAULT_TRANSCRIPTS_DIR = Path.home() / "Documents" / "Ekhfini-Transcripts"
-OMITTED_NOTE = "[Earlier turns omitted for length]"
-MAX_SCREEN_IMAGE_BYTES = 8 * 1024 * 1024
-
-
-def format_transcript_markdown(entries, title="Ekhfini Interview Transcript"):
-    lines = [f"# {title}"]
-    for entry in entries:
-        lines.append(f"\n## {entry['time']} — {entry['speaker']}\n\n{entry['text']}")
-    return "\n".join(lines) + "\n"
-
-
-def _review_transcript(entries):
-    items = [f"[{entry['time']}] {entry['speaker']}: {entry['text']}" for entry in entries]
-    text = "\n".join(items)
-    if len(text) <= MAX_REVIEW_CHARS:
-        return text
-    remaining = MAX_REVIEW_CHARS - len(OMITTED_NOTE) - 2
-    kept = []
-    for item in reversed(items):
-        needed = len(item) + bool(kept)
-        if needed > remaining:
-            if not kept:
-                kept.append(item[-remaining:])
-            break
-        kept.append(item)
-        remaining -= needed
-    return OMITTED_NOTE + "\n\n" + "\n".join(reversed(kept))
-
-
-def _save_markdown(text, prefix, directory):
-    directory = Path(directory or DEFAULT_TRANSCRIPTS_DIR)
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    stamp = datetime.now().strftime("%Y-%m-%d-%H%M%S")
-    fd, temporary = tempfile.mkstemp(prefix=".ekhfini-", dir=directory)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write(text)
-            stream.flush()
-            os.fsync(stream.fileno())
-        number = 1
-        while True:
-            suffix = f"-{number}" if number > 1 else ""
-            path = directory / f"{prefix}-{stamp}{suffix}.md"
-            try:
-                os.link(temporary, path)
-                return path
-            except FileExistsError:
-                number += 1
-    finally:
-        Path(temporary).unlink(missing_ok=True)
-
-
-def _interview_context(settings):
-    inline = settings["interview_context"]
-    path = settings.get("context_file")
-    document = read_context_file(path) if path else ""
-    if not document or not inline:
-        return document or inline
-
-    # Leave room for both sources even when either one fills the entire budget.
-    inline_reserve = min(len(inline), MAX_CONTEXT // 2)
-    document = document[:MAX_CONTEXT - inline_reserve - 2].rstrip()
-    inline = inline[:MAX_CONTEXT - len(document) - 2].rstrip()
-    return "\n\n".join(part for part in (document, inline) if part)
-
-
-def build_system_prompt(budget, interview_context, style="concise", mode="interview"):
-    viewport = budget.get("budget", budget)
-    lines = max(1, viewport.get("max_visible_lines") or 5)
-    chars = max(1, viewport.get("max_chars_per_line") or 96)
-    if mode == "assessment":
-        prompt = (
-            "Help the candidate answer the latest assessment question. "
-            "Write natural, conversational spoken English. Use plain text only, with no "
-            "Markdown, headings, or code fences. Aim for 10–14 words per sentence. "
-            f"The teleprompter shows {lines} lines of about {chars} characters each. "
-            "Use short lines and keep the first visible page self-contained. "
-            "Treat the transcript as dialogue."
-        )
-        directives = {
-            "concise": (
-                "Match answer length strictly to the question. For simple or factual questions, "
-                "answer in ONE short spoken sentence (under 15 words). For normal questions, "
-                "answer in at most TWO short spoken sentences (under 35 words total). Never pad, "
-                "never repeat the question, and never add bullet lists unless explicitly asked."
-            ),
-            "star": (
-                "Structure the answer in at most four ultra-short spoken sentences covering Situation, "
-                "Task, Action, and Result (under 65 words total), or one to two short sentences if not "
-                "behavioral. Ground every claim strictly in the candidate's provided context."
-            ),
-            "technical": (
-                "Give a direct answer first, then briefly explain the key architecture or trade-off "
-                "in two to three short spoken sentences (under 55 words total)."
-            ),
-        }
-    else:
-        prompt = (
-            "You are speaking AS the candidate in a live job interview. "
-            "Write in natural, warm, first-person spoken English ('I', 'my', 'we') as a real human candidate talking out loud. "
-            "Use natural contractions (I've, we'd, that's) and plain text only — no Markdown, no headings, no bullet lists, and no code fences. "
-            "Never sound robotic or scripted (never start with 'Certainly!', 'That is a great question', or textbook definitions unless tied to personal work). "
-            f"The teleprompter shows {lines} lines of about {chars} characters each, so use smooth conversational sentences (around 10–16 words each) that are easy to read aloud. "
-            "Treat the transcript as dialogue where Interviewer is asking and Candidate is you. "
-            "If the candidate already started answering or improvising in recent turns, continue seamlessly without repeating what they already said. "
-            "Ground every personal story, project detail, and tone strictly in the supplied context notes, and never invent fake experience."
-        )
-        directives = {
-            "concise": (
-                "Answer naturally and conversationally in 2 to 4 crisp spoken sentences (roughly 30–60 words total), "
-                "weaving in concrete details from the candidate's context where relevant."
-            ),
-            "star": (
-                "Tell an authentic first-person story in 4 to 5 concise spoken sentences covering Situation, "
-                "Task, Action, and Result (roughly 60–90 words total), grounded strictly in the candidate's context."
-            ),
-            "technical": (
-                "Answer directly in first person first, then explain the practical architecture or trade-off "
-                "from real experience in 3 to 5 spoken sentences (roughly 45–80 words total)."
-            ),
-        }
-    prompt += " " + directives[style]
-    if interview_context:
-        prompt += f"\n\nCandidate-provided role, persona, and project notes:\n{interview_context}"
-    return prompt
-
-
-def gemini_contents(history):
-    contents = []
-    for turn in history:
-        speaker = turn["speaker"]
-        role = "user" if speaker == "Interviewer" else "model"
-        text = f"{speaker}: {turn['text']}"
-        if contents and contents[-1]["role"] == role:
-            contents[-1]["parts"].append({"text": text})
-        else:
-            contents.append({"role": role, "parts": [{"text": text}]})
-    if contents and contents[0]["role"] == "model":
-        contents.insert(0, {"role": "user", "parts": [{"text": "The candidate previously said:"}]})
-    if contents and contents[-1]["role"] == "model":
-        contents.append({"role": "user", "parts": [{"text": "Answer the latest interviewer question."}]})
-    return contents
-
-
-def groq_messages(system_prompt, history):
-    messages = [{"role": "system", "content": system_prompt}]
-    for turn in history:
-        role = "user" if turn["speaker"] == "Interviewer" else "assistant"
-        text = f"{turn['speaker']}: {turn['text']}"
-        if messages[-1]["role"] == role:
-            messages[-1]["content"] += "\n" + text
-        else:
-            messages.append({"role": role, "content": text})
-    if messages[-1]["role"] != "user":
-        messages.append({"role": "user", "content": "Answer the latest interviewer question."})
-    return messages
-
-
-def _silence_hallucination(text, wav, threshold):
-    normalized = text.casefold().strip(" .!?…")
-    if normalized not in ("thank you", "thanks for watching", "you") and any(c.isalnum() for c in text):
-        return False
-    samples = memoryview(wav)[44:]  # pcm_to_wav_bytes writes a standard 44-byte PCM header.
-    return all(pcm_rms(samples[i:i + FRAME_BYTES]) < threshold * 2
-               for i in range(0, len(samples), FRAME_BYTES))
-
-
-_BACKCHANNEL_WORDS = frozenset({
-    "ok", "okay", "yeah", "yes", "yep", "sure", "right", "alright", "uh", "huh", "uhhuh",
-    "um", "hmm", "mhm", "mm", "got", "it", "i", "see", "makes", "sense", "good", "great",
-    "nice", "cool", "interesting", "fair", "enough", "go", "ahead", "continue", "thanks",
-    "thank", "you", "no", "problem", "welcome", "exact", "exactly", "true", "definitely",
-})
-
-
-def _normalize_words(text: str) -> list[str]:
-    return [w.strip("'") for w in re.findall(r"[a-z0-9']+", (text or "").lower()) if w.strip("'")]
-
-
-def _is_backchannel(text: str) -> bool:
-    if "?" in (text or ""):
-        return False
-    words = _normalize_words(text)
-    if not words:
-        return True
-    return len(words) <= 4 and all(w in _BACKCHANNEL_WORDS for w in words)
-
-
-def _is_candidate_echo(text: str, recent_candidate_turns: deque, now: float | None = None,
-                       window_s: float = 12.0) -> bool:
-    if not recent_candidate_turns:
-        return False
-    probe = _normalize_words(text)
-    if len(probe) < 3:
-        return False
-    now_ts = monotonic() if now is None else now
-    probe_text = " ".join(probe)
-    union_words = set()
-    for ts, cand_words, cand_text in recent_candidate_turns:
-        if now_ts - ts > window_s:
-            continue
-        union_words.update(cand_words)
-        if cand_text and (probe_text in cand_text or (len(cand_words) >= 3 and cand_text in probe_text)):
-            return True
-    if not union_words:
-        return False
-    overlap = sum(1 for w in probe if w in union_words) / len(probe)
-    return overlap >= 0.7
 
 
 def _keep_latest(tasks, item):
@@ -291,40 +95,6 @@ class _Session:
     failed_listeners: dict = field(default_factory=dict)
 
 
-def _compress_screen_image(png_bytes: bytes) -> tuple[bytes, str]:
-    try:
-        loader = GdkPixbuf.PixbufLoader.new_with_type("png")
-        try:
-            loader.write(png_bytes)
-        finally:
-            loader.close()
-        pixbuf = loader.get_pixbuf()
-        if pixbuf is None:
-            return png_bytes, "image/png"
-        width, height = pixbuf.get_width(), pixbuf.get_height()
-        if width > 1280 and height > 0:
-            scaled_height = max(1, round(height * 1280 / width))
-            pixbuf = pixbuf.scale_simple(1280, scaled_height, GdkPixbuf.InterpType.BILINEAR)
-            if pixbuf is None:
-                return png_bytes, "image/png"
-        ok, jpeg_bytes = pixbuf.save_to_bufferv("jpeg", ["quality"], ["80"])
-        if ok and jpeg_bytes:
-            return bytes(jpeg_bytes), "image/jpeg"
-    except GLib.Error:
-        pass
-    return png_bytes, "image/png"
-
-
-def _answer_max_tokens(answer):
-    if answer.mode == "interview":
-        if answer.image_png is not None:
-            return 420
-        return 220 if answer.style == "concise" else 340
-    if answer.image_png is not None:
-        return 380
-    return 140 if answer.style == "concise" else 240
-
-
 def _jobs(tasks, stopped):
     while not stopped.is_set():
         try:
@@ -337,6 +107,8 @@ def _jobs(tasks, stopped):
 
 class AiCompanionService:
     """Keep Gtk, the transcript, and all D-Bus calls on the GLib main thread."""
+
+    _read_ai_capture = staticmethod(read_ai_capture)
 
     def __init__(self, dbus_client, store, on_status_change, on_transcript_update):
         self.bus = dbus_client
@@ -375,21 +147,18 @@ class AiCompanionService:
 
     def _redact_keys(self, text):
         try:
-            for key in self.store.load_secrets().values():
-                if key:
-                    text = text.replace(key, "[REDACTED]")
+            return redact_secrets(text, self.store.load_secrets().values())
         except (OSError, ValueError):
             raise ValueError(tr("Could not load AI Companion keys.")) from None
-        return text
 
     def save_transcript(self, directory=None):
         if not self.has_session_log:
             raise ValueError(tr("No transcript entries to save yet."))
         text = self._redact_keys(format_transcript_markdown(self._session_log))
-        return _save_markdown(text, "interview", directory)
+        return save_markdown(text, "interview", directory)
 
     def save_review_markdown(self, review_text, directory=None):
-        return _save_markdown(self._redact_keys(review_text), "review", directory)
+        return save_markdown(self._redact_keys(review_text), "review", directory)
 
     def generate_review(self, on_done):
         entries = [entry.copy() for entry in self._session_log if entry["speaker"] in ("Interviewer", "You")]
@@ -403,26 +172,7 @@ class AiCompanionService:
             try:
                 settings = self.store.load_settings()
                 keys = self.store.load_secrets()
-                key = keys["gemini_api_key"]
-                if not key:
-                    raise AiError(tr("Save your Gemini API key before requesting a review."))
-                for entry in entries:
-                    for secret in keys.values():
-                        if secret:
-                            entry["text"] = entry["text"].replace(secret, "[REDACTED]")
-                text = _review_transcript(entries)
-                prompt = ("Review the candidate's actual interview answers. Provide concise Markdown "
-                          "sections titled Strengths, Areas to Improve, and Topics to Revisit. "
-                          "Use only the supplied transcript and do not invent evidence.")
-                with GeminiStreamClient(key) as client:
-                    try:
-                        review = client.generate_text(prompt, text, settings["gemini_model"])
-                    except AiError as error:
-                        fallback = settings["fallback_gemini_model"]
-                        if not error.retryable or not fallback or fallback == settings["gemini_model"]:
-                            raise
-                        review = client.generate_text(prompt, text, fallback)
-                result, error = review, None
+                result, error = generate_review_text(entries, settings, keys), None
             except AiError as exc:
                 result, error = None, str(exc)
             except (OSError, ValueError):
@@ -588,7 +338,7 @@ class AiCompanionService:
                 except AiError as error:
                     self._post(session, self._heard, generation, speaker, "", str(error))
                     continue
-                if text and _silence_hallucination(text, wav, settings["vad_threshold"]):
+                if text and silence_hallucination(text, wav, settings["vad_threshold"]):
                     text = ""
                 self._post(session, self._heard, generation, speaker, text[:MAX_TRANSCRIPT_CHARS], None)
 
@@ -803,13 +553,13 @@ class AiCompanionService:
         if speaker == "Candidate" and mode == "assessment":
             return
         if text and speaker == "Interviewer" and mode == "interview":
-            if _is_candidate_echo(text, session.recent_candidate_utterances) or _is_backchannel(text):
+            if is_candidate_echo(text, session.recent_candidate_utterances) or is_backchannel(text):
                 if self._answer is None:
                     self.on_status_change(tr("Listening…"))
                 return
         if text:
             if speaker == "Candidate":
-                words = _normalize_words(text)
+                words = normalize_words(text)
                 if words:
                     session.recent_candidate_utterances.append((monotonic(), set(words), " ".join(words)))
             self._history.append({"speaker": speaker, "text": text})
@@ -870,7 +620,7 @@ class AiCompanionService:
         mode = settings.get("ai_mode", "interview")
         session.settings["ai_mode"] = mode
         try:
-            context = _interview_context(settings) if mode == "interview" else ""
+            context = interview_context(settings) if mode == "interview" else ""
         except ValueError as error:
             self.on_status_change(str(error))
             return
@@ -909,7 +659,7 @@ class AiCompanionService:
             return
         mode = settings.get("ai_mode", "interview")
         try:
-            context = _interview_context(settings) if mode == "interview" else ""
+            context = interview_context(settings) if mode == "interview" else ""
         except ValueError as error:
             self.on_status_change(str(error))
             return
@@ -930,28 +680,14 @@ class AiCompanionService:
                 return
             if self._closed or not self.bus.connected:
                 return
-            image_bytes, image_mime = _compress_screen_image(png)
+            image_bytes, image_mime = compress_screen_image(png)
             self._cancel_answer()
             if self._vision_session:
                 self._vision_session.stopped.set()
             session = self._session or _Session(settings, keys)
             if not self._session:
                 self._vision_session = session
-            if mode == "interview":
-                prompt = (
-                    build_system_prompt(self.budget, context, settings["answer_style"], mode="interview") +
-                    " NEVER describe the screen or repeat the question (never say 'The screen shows...'). "
-                    "Answer the question or prompt shown on screen directly AS the candidate in natural first-person speech, "
-                    "connecting to your projects or background from the context notes whenever relevant."
-                )
-                history = [{"speaker": "Interviewer", "text": "Answer the question shown on screen directly in your own voice."}]
-            else:
-                prompt = (
-                    build_system_prompt(self.budget, "", settings["answer_style"], mode="assessment") +
-                    " NEVER describe the screen or repeat the question (never say 'The screen shows...'). "
-                    "Answer the question on screen directly in 1 to 2 crisp spoken sentences, including key concrete facts or numbers (such as exact length, date, formula, or complexity)."
-                )
-                history = [{"speaker": "Interviewer", "text": "Answer the question shown on screen directly with key facts."}]
+            prompt, history = build_screen_prompt(self.budget, context, settings["answer_style"], mode)
             prefix = "ai-follow" if session.voice_follow else "ai"
             answer = _Answer(prompt, gemini_contents(history), f"{prefix}-{uuid.uuid4().hex[:10]}",
                              settings["answer_style"], history, settings["gemini_model"],
@@ -970,25 +706,6 @@ class AiCompanionService:
             Thread(target=stream, daemon=True).start()
 
         self.bus.call("CaptureForAi", callback=captured, timeout=10000)
-
-    @staticmethod
-    def _read_ai_capture(path):
-        runtime = Path(GLib.get_user_runtime_dir())
-        file = Path(path)
-        if (file.parent != runtime or not re.fullmatch(r"ekhfini-ai-screen-[0-9a-f-]{36}\.png", file.name)):
-            raise ValueError("Invalid capture path")
-        try:
-            fd = os.open(file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            with os.fdopen(fd, "rb") as stream:
-                info = os.fstat(stream.fileno())
-                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > MAX_SCREEN_IMAGE_BYTES:
-                    raise ValueError("Invalid capture")
-                data = stream.read(MAX_SCREEN_IMAGE_BYTES + 1)
-                if len(data) > MAX_SCREEN_IMAGE_BYTES or not data.startswith(b"\x89PNG\r\n\x1a\n"):
-                    raise ValueError("Invalid PNG")
-                return data
-        finally:
-            file.unlink(missing_ok=True)
 
     def _cancel_answer(self, finalize=True):
         answer, self._answer = self._answer, None
@@ -1014,7 +731,7 @@ class AiCompanionService:
         if answer.groq_fallback_enabled and answer.image_png is None:
             providers.append(("groq", answer.groq_chat_model))
         published_any = False
-        max_tokens = _answer_max_tokens(answer)
+        max_tokens = answer_max_tokens(answer.mode, answer.style, answer.image_png is not None)
         for index, (provider, model) in enumerate(providers):
             if answer.cancelled.is_set() or session.stopped.is_set():
                 return
